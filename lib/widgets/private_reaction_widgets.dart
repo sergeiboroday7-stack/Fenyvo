@@ -137,7 +137,8 @@ extension _PrivateReactionWidgets on _ChatScreenState {
         ? ''
         : _getMessageReactions(message)[currentUser] ?? '';
 
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
+      scrollable: false,
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,

@@ -1,6 +1,7 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),{createHash}=require('node:crypto'),{isDeepStrictEqual}=require('node:util');
 const {saveRecoveryJsonAtomic}=require('./server_recovery_storage');
+const {verifyCertificate}=require('./server_transfer_crypto_verifier');
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,hex=/^[0-9a-f]{64}$/;
 const clone=x=>JSON.parse(JSON.stringify(x)),hash=x=>createHash('sha256').update(x).digest('hex');
 const plain=x=>x!==null&&typeof x==='object'&&!Array.isArray(x)&&[Object.prototype,null].includes(Object.getPrototypeOf(x));
@@ -27,6 +28,7 @@ function validateState(state){
   if(!Array.isArray(row.certificates)||row.certificates.length<1||row.certificates.length>1024)throw Error('Invalid certificate history');
   const nonces=new Set();
   for(const raw of row.certificates){const p=certificate(raw).payload;
+   if(!verifyCertificate(key.toString('base64'),raw))throw Error('Invalid stored Signal certificate signature');
    if(p.accountId!==id||p.username!==row.username||p.fromEpoch!==epoch||p.oldIdentityHash!==hash(key)||nonces.has(p.transferNonce))throw Error('Broken certificate history');
    nonces.add(p.transferNonce);key=publicKey(p.newIdentityKey);epoch=p.toEpoch;
   }
@@ -52,7 +54,8 @@ function createDeviceTransitionLedger(o){
   const t=time();prune(t);fresh();const cert=certificate(rawCertificate),p=cert.payload,username=o.getOwner(old),accountId=o.getAccountId(username),candidate=o.getCandidateKey(next),oldKey=o.getCurrentIdentity(username),stamp=o.getCredentialStamp(username);
   if(!old||!next||old===next||typeof stamp!=='string'||!stamp||username!==p.username||accountId!==p.accountId||candidate!==p.newIdentityKey||hash(publicKey(oldKey))!==p.oldIdentityHash)throw Error('Invalid authenticated transition binding');
   const row=state.accounts[accountId];if(row&&(row.username!==username||row.identityKey!==oldKey||row.certificates.length>=1024))throw Error('Current identity differs from ledger');
-  if(p.fromEpoch!==(row?.epoch??0)||row?.certificates.some(x=>x.payload.transferNonce===p.transferNonce))throw Error('Stale transition epoch or nonce');
+  if(!verifyCertificate(oldKey,cert))throw Error('Invalid Signal certificate signature');
+   if(p.fromEpoch!==(row?.epoch??0)||row?.certificates.some(x=>x.payload.transferNonce===p.transferNonce))throw Error('Stale transition epoch or nonce');
   const challenge=o.getPendingChallenge(next);
   exact(challenge,['purpose','accountId','candidateHash','nonce','issuedAt','expiresAt']);
   if(challenge.purpose!=='fenyvo-device-transfer-v1'||challenge.accountId!==accountId||challenge.candidateHash!==hash(publicKey(candidate))||

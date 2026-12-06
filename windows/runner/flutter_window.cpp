@@ -161,6 +161,14 @@ bool FlutterWindow::OnCreate() {
       SetForegroundWindow(window);
       NotifyVisibility(true);
       result->Success();
+    } else if (call.method_name() == "isForeground") {
+      HWND window = GetHandle();
+      const bool active =
+          window != nullptr &&
+          IsWindowVisible(window) &&
+          !IsIconic(window) &&
+          GetForegroundWindow() == window;
+      result->Success(flutter::EncodableValue(active));
     } else if (call.method_name() == "flash") {
       FLASHWINFO info = {sizeof(FLASHWINFO), GetHandle(), FLASHW_TRAY, 6, 0};
       FlashWindowEx(&info);

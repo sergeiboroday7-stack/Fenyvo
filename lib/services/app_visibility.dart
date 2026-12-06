@@ -38,6 +38,21 @@ class AppVisibility with WidgetsBindingObserver {
     _setForeground(active);
   }
 
+  Future<bool> actualForeground() async {
+    if (!Platform.isWindows) return foreground;
+
+    try {
+      final active = await const MethodChannel('spartan_chat/window')
+          .invokeMethod<bool>('isForeground')
+          .timeout(const Duration(seconds: 2));
+
+      return active ?? false;
+    } catch (_) {
+      // A failed native check must not silently suppress notifications.
+      return false;
+    }
+  }
+
   static bool shouldNotify({
     required bool foreground,
     required bool sameChat,

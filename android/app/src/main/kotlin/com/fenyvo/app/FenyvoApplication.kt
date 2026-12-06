@@ -1,6 +1,12 @@
 package com.fenyvo.app
 
 import android.app.Application
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.media.AudioAttributes
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import com.hiennv.flutter_callkit_incoming.CallkitEventCallback
 import com.hiennv.flutter_callkit_incoming.FlutterCallkitIncomingPlugin
@@ -13,8 +19,26 @@ class FenyvoApplication : Application(), CallkitEventCallback {
     private val network = Executors.newSingleThreadExecutor()
     override fun onCreate() {
         super.onCreate()
+        createFenyvoMessageChannels()
         FlutterCallkitIncomingPlugin.registerEventCallback(this)
     }
+    private fun createFenyvoMessageChannels() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val audio = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+        fun create(id: String, label: String, sound: Int, privateContent: Boolean) {
+            if (manager.getNotificationChannel(id) != null) return
+            val channel = NotificationChannel(id, label, NotificationManager.IMPORTANCE_HIGH)
+            channel.enableVibration(true)
+            channel.setSound(Uri.parse("android.resource://" + packageName + "/" + sound), audio)
+            if (privateContent) channel.lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+            manager.createNotificationChannel(channel)
+        }
+        create("spartan_messages_v2", "FENYVO", R.raw.fenyvo_halo, false)
+        create("fenyvo_enigma_messages_v2", "FENYVO ENIGMA", R.raw.fenyvo_enigma_phantom, true)
+        create("fenyvo_enigma_invites_v2", "FENYVO ENIGMA", R.raw.fenyvo_enigma_arrival, true)
+    }
+
     @Suppress("DEPRECATION")
     override fun onCallEvent(event: CallkitEventCallback.CallEvent, callData: Bundle) {
         if (event != CallkitEventCallback.CallEvent.DECLINE) return

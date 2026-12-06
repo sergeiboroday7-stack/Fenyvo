@@ -1,3 +1,7 @@
+import '../widgets/fenyvo_profile_avatar.dart';
+import '../services/storage_service.dart';
+
+import 'dart:convert';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -6,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../services/socket_service.dart';
 import '../theme/fenyvo_theme.dart';
 import 'contact_link_screen.dart';
+import 'temporary_contact_screen.dart';
 import '../services/app_language_service.dart';
 
 class ContactsScreen extends StatefulWidget {
@@ -232,6 +237,21 @@ class _ContactsScreenState extends State<ContactsScreen> {
     );
   }
 
+  void _openTemporaryContact() {
+    final socket = SocketService.instance;
+    if (!socket.isAuthenticated || socket.currentAccountId == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Войдите в аккаунт, чтобы открыть временный контакт'),
+        ),
+      );
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const TemporaryContactScreen()),
+    );
+  }
+
   final Set<String> _favorites = <String>{};
   String get _favoritesKey {
     final user = SocketService.instance.currentUser?.trim().toLowerCase() ?? '';
@@ -277,15 +297,27 @@ class _ContactsScreenState extends State<ContactsScreen> {
   }
 
   Widget _contactAvatar(String username) {
+    ImageProvider? profileImage;
+    final rawAvatar = StorageService.getAvatar(username);
+
+    if (rawAvatar != null && rawAvatar.isNotEmpty) {
+      try {
+        final bytes = base64Decode(rawAvatar);
+        if (bytes.isNotEmpty) {
+          profileImage = MemoryImage(bytes);
+        }
+      } catch (_) {}
+    }
     final online = _isOnline(username);
 
     return Stack(
       clipBehavior: Clip.none,
       children: [
-        CircleAvatar(
+        FenyvoProfileAvatar(
+          image: profileImage,
           radius: 25,
           backgroundColor: FenyvoPalette.surfaceSoft,
-          child: Text(
+          fallback: Text(
             username.isEmpty ? '?' : username[0].toUpperCase(),
             style: const TextStyle(
               color: FenyvoPalette.gold,
@@ -382,6 +414,11 @@ class _ContactsScreenState extends State<ContactsScreen> {
       appBar: AppBar(
         title: Text(AppLanguageService.instance.text('contactsPageTitle')),
         actions: [
+          IconButton(
+            tooltip: 'Временный контакт · Signal E2EE',
+            onPressed: _openTemporaryContact,
+            icon: const Icon(Icons.hourglass_top_rounded),
+          ),
           IconButton(
             tooltip: AppLanguageService.instance.text('contactsRefresh'),
             onPressed: _refreshContacts,

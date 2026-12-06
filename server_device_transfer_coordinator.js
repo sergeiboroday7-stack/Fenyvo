@@ -2,6 +2,7 @@
 const {createHash}=require('node:crypto');
 const {createTransferChallenges}=require('./server_device_transfer_challenges');
 const {createDeviceTransitionLedger}=require('./server_device_transition_ledger');
+const {verifyApproval}=require('./server_transfer_crypto_verifier');
 const hash=b=>createHash('sha256').update(b).digest('hex'),hex=/^[0-9a-f]{64}$/;
 function publicKey(s){if(typeof s!=='string')throw Error('Invalid public key');const b=Buffer.from(s,'base64');if(b.length!==33||b[0]!==5||b.toString('base64')!==s)throw Error('Invalid public key');return b;}
 function signature(s){if(typeof s!=='string')throw Error('Invalid signature encoding');const b=Buffer.from(s,'base64');if(b.length!==64||b.toString('base64')!==s)throw Error('Invalid signature encoding');}
@@ -56,7 +57,7 @@ function createDeviceTransferCoordinator(o){
   const approval=data.approval,p=approval.payload,cert=data.certificate,fields=['purpose','accountId','username','oldIdentityHash','newIdentityKey','candidateHash','nonce','issuedAt','expiresAt'];
   if(!p||typeof p!=='object'||Array.isArray(p)||Object.keys(p).length!==fields.length||fields.some(k=>!Object.hasOwn(p,k)))throw Error('Invalid approval payload');
   if(Object.keys(approval).length!==2||!Object.hasOwn(approval,'payload')||!Object.hasOwn(approval,'signature'))throw Error('Invalid approval envelope');
-  signature(approval.signature);for(const k of Object.keys(r.challenge))if(p[k]!==r.challenge[k])throw Error('Approval challenge differs');
+  signature(approval.signature);if(!verifyApproval(r.oldKey,approval))throw Error('Invalid Signal approval signature');for(const k of Object.keys(r.challenge))if(p[k]!==r.challenge[k])throw Error('Approval challenge differs');
   if(p.username!==r.username||p.newIdentityKey!==r.candidate||p.oldIdentityHash!==hash(publicKey(r.oldKey))||
     cert.payload?.fromEpoch!==r.fromEpoch||cert.payload?.transferNonce!==r.nonce)throw Error('Approval target differs');
   ledger.stage(old,r.next,cert);r.approved=true;

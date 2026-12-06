@@ -1,3 +1,5 @@
+import '../widgets/fenyvo_platform_card.dart';
+
 import 'dart:io';
 import 'dart:async';
 import 'dart:convert';
@@ -242,7 +244,9 @@ class _GroupCallScreenState extends State<GroupCallScreen> with RouteAware {
       } catch (_) {}
     }
 
-    final action = await showModalBottomSheet<String>(
+    final action = await showFenyvoPlatformCard<String>(
+      scrollable: false,
+      maxWidth: 540,
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
@@ -254,7 +258,9 @@ class _GroupCallScreenState extends State<GroupCallScreen> with RouteAware {
           margin: EdgeInsets.only(
             left: 8,
             right: 8,
-            top: MediaQuery.sizeOf(sheetContext).height * 0.28,
+            top: Theme.of(sheetContext).platform == TargetPlatform.windows
+                ? 8
+                : MediaQuery.sizeOf(sheetContext).height * 0.28,
             bottom: 8,
           ),
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
@@ -1338,8 +1344,9 @@ class _GroupCallScreenState extends State<GroupCallScreen> with RouteAware {
   ) async {
     final stage = members.where((member) => !member.isViewer).toList();
     final viewers = members.where((member) => member.isViewer).toList();
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
       context: context,
+      scrollable: false,
       showDragHandle: true,
       builder: (sheetContext) => SafeArea(
         child: ListView(
@@ -1433,6 +1440,11 @@ class _GroupCallScreenState extends State<GroupCallScreen> with RouteAware {
         !mounted ||
         event is! KeyDownEvent ||
         _recordingVoice) {
+      return false;
+    }
+
+    // Never capture keyboard input from another screen or dialog.
+    if (ModalRoute.of(context)?.isCurrent != true) {
       return false;
     }
 
@@ -1812,7 +1824,7 @@ class _GroupCallScreenState extends State<GroupCallScreen> with RouteAware {
                                     _chatFocusNode.unfocus();
 
                                     final action =
-                                        await showModalBottomSheet<String>(
+                                        await showFenyvoPlatformCard<String>(
                                           context: context,
                                           backgroundColor: const Color(
                                             0xFF171717,
@@ -2125,7 +2137,7 @@ class _GroupCallScreenState extends State<GroupCallScreen> with RouteAware {
                                     onLongPress: () async {
                                       if (!call.canManageBroadcast) return;
                                       final action =
-                                          await showModalBottomSheet<String>(
+                                          await showFenyvoPlatformCard<String>(
                                             context: context,
                                             builder: (sheetContext) => SafeArea(
                                               child: ListTile(
@@ -2931,7 +2943,7 @@ class _VideoTile extends StatelessWidget {
 
   void _showModeration(BuildContext context) {
     final parentContext = context;
-    showModalBottomSheet<void>(
+    showFenyvoPlatformCard<void>(
       context: context,
       showDragHandle: true,
       builder: (context) => _ModerationSheet(
@@ -3162,7 +3174,7 @@ class _TopAndBottomChrome extends StatelessWidget {
   }
 
   Future<void> _showLayoutSheet(BuildContext context) async {
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
       context: context,
       showDragHandle: true,
       builder: (context) => SafeArea(
@@ -3212,7 +3224,8 @@ class _TopAndBottomChrome extends StatelessWidget {
   }
 
   Future<void> _showActions(BuildContext context) async {
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
+      scrollable: false,
       context: context,
       showDragHandle: true,
       builder: (context) => SafeArea(

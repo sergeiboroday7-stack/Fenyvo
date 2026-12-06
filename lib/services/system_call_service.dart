@@ -14,11 +14,83 @@ import 'app_visibility.dart';
 import 'socket_service.dart';
 import 'notification_service.dart';
 import 'native_call_notification_language.dart';
+import 'background_push_presenter.dart';
+import 'background_push_receipt_store.dart';
+import 'background_push_resolver.dart';
 
 @pragma('vm:entry-point')
 Future<void> spartanBackgroundMessage(RemoteMessage message) async {
   await Firebase.initializeApp();
-  await SystemCallService.handlePush(message.data);
+
+  final data = message.data;
+  final type = data['type'];
+
+  // Preserve the existing call path before any message policy.
+  if (type == 'call_invite' || type == 'call_cancel') {
+    await SystemCallService.handlePush(data);
+    return;
+  }
+
+  if (!Platform.isAndroid ||
+      !const bool.fromEnvironment(
+        'FENYVO_BACKGROUND_PUSH_BINDING_TEST',
+        defaultValue: false,
+      )) {
+    await SystemCallService.handlePush(data);
+    return;
+  }
+
+  if (type is! String ||
+      !BackgroundPushResolver.supportedTypes.contains(type) ||
+      data['localPushVersion'] != '1') {
+    await SystemCallService.handlePush(data);
+    return;
+  }
+
+  // Notification payloads are already managed by Android.
+  // Only negotiated data-only messages may create local cards.
+  if (message.notification != null) return;
+
+  try {
+    final language = await NativeCallNotificationLanguage.savedCode();
+
+    final registration = data['registrationId'];
+    final eventId = message.messageId;
+
+    if (registration is! String || eventId == null || eventId.isEmpty) {
+      return;
+    }
+
+    final route = await BackgroundPushResolver().resolve(
+      data,
+      systemAllowsSound: true,
+      now: DateTime.now(),
+    );
+
+    if (route != BackgroundPushRoute.audible &&
+        route != BackgroundPushRoute.silent) {
+      return;
+    }
+
+    final accepted = await BackgroundPushReceiptStore().claim(
+      registrationId: registration,
+      eventId: eventId,
+      type: type,
+      now: DateTime.now(),
+    );
+
+    if (!accepted) return;
+
+    await BackgroundPushPresenter().show(
+      data: data,
+      language: language,
+      systemAllowsSound: true,
+      now: DateTime.now(),
+    );
+  } catch (_) {
+    // Never log registration IDs or protected push fields.
+    debugPrint('Background message notification unavailable');
+  }
 }
 
 /// OS incoming UI is separate from the authenticated WebRTC session.

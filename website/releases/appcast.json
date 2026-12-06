@@ -1,52 +1,73 @@
 {
-  "schemaVersion": 1,
-  "publishedAt": "2026-11-11T09:41:16.459Z",
-  "platforms": {
-    "android": {
-      "version": "1.8.2",
-      "build": 6296,
-      "minimumSupportedBuild": 0,
-      "downloadUrl": "https://fenyvo.com/download/Fenyvo-1.8.2-arm64.apk",
-      "sha256": "44b16a7ae0e64b2ac93a3ab14af09eff03bdc7cf4f8bf80935b0e0aad0e11994",
-      "sizeBytes": 79305296,
-      "publishedAt": "2026-11-10T17:02:55.312417Z",
-      "notes": {
-        "ru": [
-          "Обновлена обработка записи голосовых сообщений при отображении HEX VIDEO.",
-          "Улучшена координация аудиозаписи и воспроизведения видеосообщений.",
-          "Обновлена Android-сборка FENYVO до версии 6296."
-        ],
-        "en": [
-          "Updated voice recording handling while HEX VIDEO messages are visible.",
-          "Improved coordination between audio recording and video playback.",
-          "Updated the FENYVO Android build to 6296."
-        ],
-        "uk": [
-          "Оновлено обробку запису голосових повідомлень під час відображення HEX VIDEO.",
-          "Покращено узгодження аудіозапису та відтворення відеоповідомлень.",
-          "Оновлено Android-збірку FENYVO до версії 6296."
-        ]
-      }
-    },
-    "windows": {
-      "version": "1.8.2",
-      "build": 6296,
-      "minimumSupportedBuild": 0,
-      "downloadUrl": "https://fenyvo.com/download/Fenyvo-1.8.2-windows-x64.zip",
-      "sha256": "24090dc82dd44984ab1327dcb0b5be9a9c272d2b331089945fda26ba82af54a2",
-      "sizeBytes": 31172850,
-      "publishedAt": "2026-11-11T09:41:16.459Z",
-      "notes": {
-        "ru": [
-          "Обновлена Windows-сборка FENYVO до 6296. Сквозное шифрование личных сообщений работает автоматически."
-        ],
-        "uk": [
-          "Оновлено Windows-збірку FENYVO до 6296. Наскрізне шифрування особистих повідомлень працює автоматично."
-        ],
-        "en": [
-          "Updated FENYVO for Windows to build 6296. End-to-end encryption of private messages works automatically."
-        ]
-      }
-    }
-  }
+    "schemaVersion":  1,
+    "publishedAt":  "2026-12-05T09:10:17Z",
+    "platforms":  {
+                      "android":  {
+                                      "version":  "1.8.2",
+                                      "build":  30367,
+                                      "minimumSupportedBuild":  0,
+                                      "downloadUrl":  "https://fenyvo.com/download/FENYVO-Android-1.8.2-30367-arm64.apk",
+                                      "sha256":  "6debd5a113382ad2bdc599c0906f4ed0c51f6569612d4b1af8ed052bd0113193",
+                                      "sizeBytes":  67700240,
+                                      "publishedAt":  "2026-12-05T09:10:17Z",
+                                      "notes":  {
+                                                    "ru":  [
+                                                               "Улучшены защищённые временные чаты FENYVO ENIGMA.",
+                                                               "Добавлено управление звуком отдельных чатов.",
+                                                               "Добавлены общие настройки звуков FENYVO и ENIGMA.",
+                                                               "Улучшены уведомления и просмотр аватаров.",
+                                                               "Исправлены ошибки переходов между чатами."
+                                                           ],
+                                                    "uk":  [
+                                                               "Покращено захищені тимчасові чати FENYVO ENIGMA.",
+                                                               "Додано керування звуком окремих чатів.",
+                                                               "Додано загальні налаштування звуків FENYVO та ENIGMA.",
+                                                               "Покращено сповіщення та перегляд аватарів.",
+                                                               "Виправлено помилки переходів між чатами."
+                                                           ],
+                                                    "en":  [
+                                                               "Improved FENYVO ENIGMA secure temporary chats.",
+                                                               "Added per-chat sound controls.",
+                                                               "Added global FENYVO and ENIGMA sound settings.",
+                                                               "Improved notifications and avatar previews.",
+                                                               "Fixed chat navigation issues."
+                                                           ]
+                                                }
+                                  },
+                      "windows":  {
+                                      "version":  "1.8.2",
+                                      "build":  30367,
+                                      "minimumSupportedBuild":  0,
+                                      "downloadUrl":  "https://fenyvo.com/download/FENYVO-Windows-1.8.2-30367.zip",
+                                      "sha256":  "3735660115cd60ac280db3208c58fa32dd3d01aa4eb32239ad1fd5eee26afef2",
+                                      "sizeBytes":  35012752,
+                                      "publishedAt":  "2026-12-05T09:10:17Z",
+                                      "notes":  {
+                                                    "ru":  [
+                                                               "Улучшены защищённые временные чаты FENYVO ENIGMA.",
+                                                               "Добавлено управление звуком отдельных чатов.",
+                                                               "Добавлены общие настройки звуков FENYVO и ENIGMA.",
+                                                               "Улучшены уведомления и просмотр аватаров.",
+                                                               "Исправлены ошибки переходов между чатами.",
+                                                               "Исправлены уведомления ENIGMA при свёрнутом приложении."
+                                                           ],
+                                                    "uk":  [
+                                                               "Покращено захищені тимчасові чати FENYVO ENIGMA.",
+                                                               "Додано керування звуком окремих чатів.",
+                                                               "Додано загальні налаштування звуків FENYVO та ENIGMA.",
+                                                               "Покращено сповіщення та перегляд аватарів.",
+                                                               "Виправлено помилки переходів між чатами.",
+                                                               "Виправлено сповіщення ENIGMA у згорнутому застосунку."
+                                                           ],
+                                                    "en":  [
+                                                               "Improved FENYVO ENIGMA secure temporary chats.",
+                                                               "Added per-chat sound controls.",
+                                                               "Added global FENYVO and ENIGMA sound settings.",
+                                                               "Improved notifications and avatar previews.",
+                                                               "Fixed chat navigation issues.",
+                                                               "Fixed ENIGMA notifications when the application is minimized."
+                                                           ]
+                                                }
+                                  }
+                  }
 }

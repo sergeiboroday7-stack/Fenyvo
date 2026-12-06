@@ -1,0 +1,11 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {resolveExactNickname} = require('../server_enigma_nickname_lookup');
+const users = {Alla1: {}, Bob: {}};
+test('exact case-insensitive lookup', () => assert.equal(resolveExactNickname(users, 'alla1', 'Bob'), 'Alla1'));
+test('unknown user rejected', () => assert.equal(resolveExactNickname(users, 'missing', 'Bob'), null));
+test('self lookup rejected', () => assert.equal(resolveExactNickname(users, 'bob', 'Bob'), null));
+test('partial nickname rejected', () => assert.equal(resolveExactNickname(users, 'All', 'Bob'), null));
+test('ambiguous casefold rejected', () => assert.equal(resolveExactNickname({Alla1: {}, alla1: {}}, 'alla1', 'Bob'), null));
+test('invalid input rejected', () => {assert.equal(resolveExactNickname(users, '', 'Bob'), null);assert.equal(resolveExactNickname(users, 'a\nb', 'Bob'), null);});

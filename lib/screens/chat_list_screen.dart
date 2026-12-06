@@ -1,3 +1,7 @@
+import '../services/background_push_tap_route.dart';
+import '../widgets/fenyvo_platform_card.dart';
+import '../widgets/fenyvo_profile_avatar.dart';
+import '../widgets/fenyvo_centered_dialog.dart';
 import '../services/message_content_gate.dart';
 import 'recovery_setup_screen.dart';
 import '../theme/fenyvo_theme.dart';
@@ -15,10 +19,20 @@ import 'saved_messages_screen.dart';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+
+import '../widgets/fenyvo_mute_indicator.dart';
+
+import '../services/chat_mute_policy.dart';
+import '../services/chat_mute_store.dart';
+import '../widgets/fenyvo_chat_mute_menu.dart';
+
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/socket_service.dart';
+import '../services/temporary_chat_hub.dart';
+import '../services/temporary_trust_l10n.dart';
 import '../services/contact_link_service.dart';
+import '../services/incoming_share_service.dart';
 import '../services/notification_service.dart';
 import '../services/firebase_messaging_service.dart';
 import '../services/storage_service.dart';
@@ -31,15 +45,24 @@ import 'group_chat_screen.dart';
 import 'group_create_screen.dart';
 import 'contact_link_screen.dart';
 import 'contacts_screen.dart';
+import 'temporary_contact_screen.dart';
 
 class ChatListScreen extends StatefulWidget {
-  const ChatListScreen({super.key});
+  const ChatListScreen({
+    super.key,
+    this.enigmaEnded = false,
+    this.enigmaPeerEnded = false,
+  });
+
+  final bool enigmaEnded;
+  final bool enigmaPeerEnded;
 
   @override
   State<ChatListScreen> createState() => _ChatListScreenState();
 }
 
 class _ChatListScreenState extends State<ChatListScreen> {
+  bool _showEnigmaEndNotice = true;
   // RECOVERY_MIGRATION_PROMPT_V1
   static final Set<String> _recoveryPromptedUsers = <String>{};
 
@@ -141,8 +164,160 @@ class _ChatListScreenState extends State<ChatListScreen> {
   StreamSubscription<String>? _notificationTapSubscription;
 
   StreamSubscription<String>? _firebaseNotificationTapSubscription;
+  bool _incomingSharePickerOpen = false;
+
+  void _handleIncomingShare() {
+    if (!mounted ||
+        _incomingSharePickerOpen ||
+        !SocketService.instance.isAuthenticated ||
+        SocketService.instance.currentAccountId == null)
+      return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _incomingSharePickerOpen) return;
+      unawaited(_chooseIncomingShareRecipient());
+    });
+  }
+
+  Future<void> _chooseIncomingShareRecipient() async {
+    if (_incomingSharePickerOpen ||
+        !mounted ||
+        !SocketService.instance.isAuthenticated)
+      return;
+    final error = IncomingShareService.instance.takeError();
+    if (error != null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(error)));
+    }
+    final share = IncomingShareService.instance.takePending();
+    if (share == null) return;
+    _incomingSharePickerOpen = true;
+    final accountId = SocketService.instance.currentAccountId;
+    final owner = SocketService.instance.currentUser;
+    try {
+      final users =
+          StorageService.getChatUsers(owner ?? '')
+              .where(
+                (user) =>
+                    user.isNotEmpty &&
+                    user != owner &&
+                    !user.startsWith('group::'),
+              )
+              .toSet()
+              .toList()
+            ..sort();
+      if (!mounted) return;
+      final target = await showFenyvoPlatformCard<String>(
+        context: context,
+        isScrollControlled: true,
+        builder: (sheetContext) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Отправить через FENYVO',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  share.images.isNotEmpty
+                      ? 'Изображений: ${share.images.length}. Выберите контакт.'
+                      : 'Выберите контакт для отправки текста.',
+                ),
+                const SizedBox(height: 8),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 360),
+                  child: users.isEmpty
+                      ? const Padding(
+                          padding: EdgeInsets.all(16),
+                          child: Text(
+                            'Нет доступных личных чатов. Сначала добавьте контакт.',
+                          ),
+                        )
+                      : ListView.builder(
+                          shrinkWrap: true,
+                          itemCount: users.length,
+                          itemBuilder: (_, index) => ListTile(
+                            leading: const Icon(Icons.person_outline),
+                            title: Text(users[index]),
+                            onTap: () =>
+                                Navigator.of(sheetContext).pop(users[index]),
+                          ),
+                        ),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.of(sheetContext).pop(),
+                  child: const Text('Отмена'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      if (!mounted ||
+          target == null ||
+          !SocketService.instance.isAuthenticated ||
+          SocketService.instance.currentAccountId != accountId ||
+          SocketService.instance.currentUser != owner)
+        return;
+      // Return only for a canonical-looking Trust invitation. The actual
+      // invitation validity is always checked by the Trust protocol itself.
+      final isTrustLink =
+          share.images.isEmpty &&
+          RegExp(r'https://fenyvo\.com/t/[a-f0-9]{64}(?![a-f0-9])')
+              .hasMatch(share.text);
+      final returnToTrust = await Navigator.of(context).push<bool>(
+        MaterialPageRoute<bool>(
+          builder: (_) => ChatScreen(
+            targetUser: target,
+            initialShare: share,
+            returnToTrustAfterShare: isTrustLink,
+          ),
+        ),
+      );
+      if (returnToTrust == true &&
+          mounted &&
+          SocketService.instance.isAuthenticated &&
+          SocketService.instance.currentAccountId == accountId &&
+          SocketService.instance.currentUser == owner) {
+        await Navigator.of(context).push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => const TemporaryContactScreen(),
+          ),
+        );
+      }
+    } finally {
+      _incomingSharePickerOpen = false;
+      if (mounted && IncomingShareService.instance.pending != null) {
+        _handleIncomingShare();
+      }
+    }
+  }
 
   void _handlePendingContactLink() {
+    if (!mounted ||
+        !SocketService.instance.isAuthenticated ||
+        SocketService.instance.currentAccountId == null)
+      return;
+    final temporaryToken = ContactLinkService.instance
+        .takePendingTemporaryToken();
+    if (temporaryToken != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            !SocketService.instance.isAuthenticated ||
+            SocketService.instance.currentAccountId == null)
+          return;
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) =>
+                TemporaryContactScreen(initialToken: temporaryToken),
+          ),
+        );
+      });
+      return;
+    }
     final username = ContactLinkService.instance.takePendingUsername()?.trim();
     if (!mounted || username == null || username.isEmpty) return;
 
@@ -160,12 +335,17 @@ class _ChatListScreenState extends State<ChatListScreen> {
   void initState() {
     super.initState();
     _presence = PresenceTracker()..addListener(_handlePresenceChanged);
+    TemporaryChatHub.instance.attach();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _offerRecoverySetup();
     });
     unawaited(_restoreContactsWidth());
 
     ContactLinkService.instance.addListener(_handlePendingContactLink);
+    IncomingShareService.instance.addListener(_handleIncomingShare);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _handleIncomingShare();
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _handlePendingContactLink();
     });
@@ -210,6 +390,7 @@ class _ChatListScreenState extends State<ChatListScreen> {
   @override
   void dispose() {
     ContactLinkService.instance.removeListener(_handlePendingContactLink);
+    IncomingShareService.instance.removeListener(_handleIncomingShare);
     SocketService.instance.removeMessageHandler(_handleMessage);
     _presence
       ..removeListener(_handlePresenceChanged)
@@ -926,13 +1107,17 @@ class _ChatListScreenState extends State<ChatListScreen> {
               id.isNotEmpty &&
               incoming['e2ee'] == true &&
               SocketService.instance.currentUser?.trim() == currentUser) {
-            final persistedForAck = StorageService
-                .getMessagesVisibleForOwner(currentUser, from)
-                .any((stored) =>
-                    stored['id']?.toString().trim() == id &&
-                    stored['from']?.toString().trim() == from &&
-                    stored['to']?.toString().trim() == currentUser &&
-                    stored['e2ee'] == true);
+            final persistedForAck =
+                StorageService.getMessagesVisibleForOwner(
+                  currentUser,
+                  from,
+                ).any(
+                  (stored) =>
+                      stored['id']?.toString().trim() == id &&
+                      stored['from']?.toString().trim() == from &&
+                      stored['to']?.toString().trim() == currentUser &&
+                      stored['e2ee'] == true,
+                );
             if (persistedForAck) {
               SocketService.instance.sendMessageDelivered(
                 messageId: id,
@@ -1029,7 +1214,72 @@ class _ChatListScreenState extends State<ChatListScreen> {
   // НАЖАТИЕ НА УВЕДОМЛЕНИЕ
   // ========================================
 
+  Future<void> _resolveBackgroundNotificationTap(String payload) async {
+    if (!const bool.fromEnvironment(
+      'FENYVO_BACKGROUND_PUSH_BINDING_TEST',
+      defaultValue: false,
+    )) {
+      return;
+    }
+
+    final socket = SocketService.instance;
+    final account = socket.currentAccountId;
+    final owner = socket.currentUser;
+    final generation = socket.deviceTransferSessionGeneration;
+
+    bool current() =>
+        mounted &&
+        socket.isAuthenticated &&
+        account != null &&
+        owner != null &&
+        socket.currentAccountId == account &&
+        socket.currentUser == owner &&
+        socket.deviceTransferSessionGeneration == generation &&
+        !CallService.instance.hasCall;
+
+    if (!current()) return;
+
+    final route = await BackgroundPushTapRoute.resolve(
+      payload,
+      activeAccountId: account,
+      isCurrent: current,
+    );
+
+    if (route == null || !current()) return;
+
+    _handleNotificationPayload(route);
+  }
+
   void _handleNotificationPayload(String payload) {
+    if (BackgroundPushTapRoute.isLocalRoute(payload)) {
+      unawaited(_resolveBackgroundNotificationTap(payload));
+      return;
+    }
+    // ENIGMA_NOTIFICATION_ROUTE_STEP538: no sender identity in payload.
+    final enigmaPayload = payload.trim();
+    if (const {
+      'enigma',
+      'enigma:invite',
+      'enigma:approval',
+      'enigma:ready',
+      'enigma:message',
+    }.contains(enigmaPayload)) {
+      final socket = SocketService.instance;
+      if (!mounted ||
+          !socket.isAuthenticated ||
+          socket.currentAccountId == null ||
+          socket.currentUser == null) {
+        return;
+      }
+      Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) =>
+              TemporaryContactScreen(notificationKind: enigmaPayload),
+        ),
+      );
+      return;
+    }
+
     if (CallService.instance.hasCall) return;
     if (!mounted) {
       return;
@@ -1270,7 +1520,11 @@ class _ChatListScreenState extends State<ChatListScreen> {
           key: ValueKey('avatar_$username'),
           radius: radius,
           backgroundColor: FenyvoPalette.canvas,
-          backgroundImage: image,
+          backgroundImage: ResizeImage(
+            image,
+            width: 128,
+            allowUpscaling: false,
+          ),
         );
       } catch (error) {
         print('❌ Ошибка аватарки $username: $error');
@@ -1296,87 +1550,18 @@ class _ChatListScreenState extends State<ChatListScreen> {
   // УВЕЛИЧЕННАЯ АВАТАРКА
   // ========================================
 
-  void _showAvatarPreview(String username) {
-    final avatar = StorageService.getAvatar(username);
+  Future<void> _showAvatarPreview(String username) async {
+    if (!mounted) return;
 
-    if (avatar == null || avatar.isEmpty) {
-      return;
-    }
+    final avatar = StorageService.getAvatar(username);
+    if (avatar == null || avatar.isEmpty) return;
 
     try {
       final bytes = base64Decode(avatar);
+      if (bytes.isEmpty) return;
 
-      if (bytes.isEmpty) {
-        return;
-      }
-
-      final image = MemoryImage(bytes);
-
-      showDialog<void>(
-        context: context,
-        barrierColor: Colors.black.withValues(alpha: 0.85),
-        builder: (dialogContext) {
-          final screenWidth = MediaQuery.of(dialogContext).size.width;
-
-          final size = screenWidth > 320 ? 260.0 : 220.0;
-
-          return Dialog(
-            backgroundColor: Colors.transparent,
-            elevation: 0,
-            insetPadding: const EdgeInsets.all(24),
-            child: GestureDetector(
-              onTap: () {
-                Navigator.of(dialogContext).pop();
-              },
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: size,
-                    height: size,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: const Color(0xFFD4AF37),
-                        width: 3,
-                      ),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.5),
-                          blurRadius: 20,
-                          spreadRadius: 3,
-                        ),
-                      ],
-                    ),
-                    child: ClipOval(
-                      child: Image(
-                        image: image,
-                        width: size,
-                        height: size,
-                        fit: BoxFit.cover,
-                      ),
-                    ),
-                  ),
-
-                  const SizedBox(height: 18),
-
-                  Text(
-                    username,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      );
-    } catch (error) {
-      print('❌ Ошибка увеличения аватарки $username: $error');
-    }
+      await showFenyvoProfileAvatar(context, MemoryImage(bytes));
+    } catch (_) {}
   }
 
   // ========================================
@@ -1426,6 +1611,37 @@ class _ChatListScreenState extends State<ChatListScreen> {
     );
   }
 
+  Future<void> _showGroupMuteOptions(String groupId) async {
+    final socket = SocketService.instance;
+    final account = socket.currentAccountId;
+    final owner = socket.currentUser;
+    final generation = socket.deviceTransferSessionGeneration;
+
+    bool current() =>
+        mounted &&
+        socket.isAuthenticated &&
+        socket.currentAccountId == account &&
+        socket.currentUser == owner &&
+        socket.deviceTransferSessionGeneration == generation &&
+        _groups.any((group) => group['id']?.toString() == groupId);
+
+    if (account == null || account.isEmpty || groupId.isEmpty || !current()) {
+      return;
+    }
+
+    final changed = await FenyvoChatMuteMenu.manage(
+      context: context,
+      accountId: account,
+      scope: ChatMuteScope.groupChat,
+      chatId: groupId,
+      isCurrent: current,
+    );
+
+    if (changed && current()) {
+      setState(() {});
+    }
+  }
+
   Widget _buildGroupTile(Map<String, dynamic> group) {
     final id = group['id']?.toString() ?? '';
     final name = group['name']?.toString() ?? _tr('group');
@@ -1443,6 +1659,34 @@ class _ChatListScreenState extends State<ChatListScreen> {
       ),
       selected: _selectedDesktopGroup?['id'] == id,
       onTap: () => _openGroup(group),
+      onLongPress: () => _showGroupMuteOptions(id),
+      muteIndicator: _chatMuteIndicator(ChatMuteScope.groupChat, id),
+    );
+  }
+
+  Widget _chatMuteIndicator(ChatMuteScope scope, String chatId) {
+    final socket = SocketService.instance;
+    final account = socket.currentAccountId;
+    final owner = socket.currentUser;
+    final generation = socket.deviceTransferSessionGeneration;
+
+    bool current() =>
+        mounted &&
+        socket.isAuthenticated &&
+        socket.currentAccountId == account &&
+        socket.currentUser == owner &&
+        socket.deviceTransferSessionGeneration == generation;
+
+    if (account == null || account.isEmpty || chatId.isEmpty || !current()) {
+      return const SizedBox.shrink();
+    }
+
+    return FenyvoMuteIndicator(
+      key: ValueKey((account, generation, scope, chatId)),
+      accountId: account,
+      scope: scope,
+      chatId: chatId,
+      isCurrent: current,
     );
   }
 
@@ -1456,6 +1700,7 @@ class _ChatListScreenState extends State<ChatListScreen> {
     bool selected = false,
     bool pinned = false,
     VoidCallback? onLongPress,
+    Widget? muteIndicator,
   }) {
     const cardRadius = BorderRadius.all(Radius.circular(17));
     return Padding(
@@ -1466,6 +1711,7 @@ class _ChatListScreenState extends State<ChatListScreen> {
         child: InkWell(
           onTap: onTap,
           onLongPress: onLongPress,
+          onSecondaryTap: onLongPress,
           borderRadius: cardRadius,
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 220),
@@ -1504,15 +1750,22 @@ class _ChatListScreenState extends State<ChatListScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: FenyvoPalette.ink,
-                        ),
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: FenyvoPalette.ink,
+                              ),
+                            ),
+                          ),
+                          if (muteIndicator != null) muteIndicator,
+                        ],
                       ),
                       const SizedBox(height: 5),
                       Text(
@@ -1582,12 +1835,60 @@ class _ChatListScreenState extends State<ChatListScreen> {
     );
   }
 
+  Future<T?> _desktopCard<T>({
+    required BuildContext context,
+    required WidgetBuilder builder,
+    bool tall = false,
+  }) {
+    if (Theme.of(context).platform == TargetPlatform.windows) {
+      return FenyvoCenteredDialog.open<T>(
+        context: context,
+        builder: builder,
+        maxWidth: tall ? 600 : 460,
+        scrollable: !tall,
+      );
+    }
+
+    return showModalBottomSheet<T>(
+      context: context,
+      builder: builder,
+      showDragHandle: true,
+      isScrollControlled: tall,
+    );
+  }
+
   Future<void> _showChatOptions(String user) async {
     final owner = SocketService.instance.currentUser ?? '';
+    final socket = SocketService.instance;
+    final account = socket.currentAccountId;
+    final generation = socket.deviceTransferSessionGeneration;
+
+    bool current() =>
+        mounted &&
+        socket.isAuthenticated &&
+        socket.currentUser == owner &&
+        socket.currentAccountId == account &&
+        socket.deviceTransferSessionGeneration == generation;
+
+    if (account == null || account.isEmpty || !current()) return;
+
+    bool? muted;
+    try {
+      muted = await ChatMuteStore().isMuted(
+        accountId: account,
+        scope: ChatMuteScope.privateChat,
+        chatId: user,
+        now: DateTime.now(),
+      );
+    } catch (_) {
+      // Preserve existing menu actions if preferences are unavailable.
+    }
+
+    if (!current()) return;
+
     final pinned = StorageService.getPinnedChats(owner).contains(user);
-    final action = await showModalBottomSheet<String>(
+    final action = await _desktopCard<String>(
       context: context,
-      showDragHandle: true,
       builder: (context) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1597,6 +1898,18 @@ class _ChatListScreenState extends State<ChatListScreen> {
               title: Text(pinned ? _tr('unpinChat') : _tr('pinChat')),
               onTap: () => Navigator.pop(context, 'pin'),
             ),
+
+            if (muted != null)
+              ListTile(
+                leading: Icon(
+                  muted == true
+                      ? Icons.notifications_active_outlined
+                      : Icons.notifications_off_outlined,
+                  color: const Color(0xFFD8B36C),
+                ),
+                title: Text(FenyvoChatMuteMenu.muteLabel(muted == true)),
+                onTap: () => Navigator.pop(context, 'mute'),
+              ),
             ListTile(
               leading: const Icon(Icons.delete_outline),
               title: Text(_tr('deleteLocalHistory')),
@@ -1607,6 +1920,23 @@ class _ChatListScreenState extends State<ChatListScreen> {
       ),
     );
     if (!mounted) return;
+    if (action == 'mute') {
+      if (!current()) return;
+
+      final changed = await FenyvoChatMuteMenu.manage(
+        context: context,
+        accountId: account,
+        scope: ChatMuteScope.privateChat,
+        chatId: user,
+        isCurrent: current,
+      );
+
+      if (changed && current()) {
+        setState(() {});
+      }
+      return;
+    }
+
     if (action == 'pin') {
       StorageService.togglePinChat(owner, user);
       setState(() {});
@@ -1656,6 +1986,14 @@ class _ChatListScreenState extends State<ChatListScreen> {
           !_desktopSaved &&
           _selectedDesktopGroup == null,
       avatar: GestureDetector(
+        onTap: () {
+          final avatar = StorageService.getAvatar(user);
+          if (avatar == null || avatar.isEmpty) {
+            _openChat(user);
+          } else {
+            _showAvatarPreview(user);
+          }
+        },
         onLongPress: () => _showAvatarPreview(user),
         child: Container(
           padding: const EdgeInsets.all(2.5),
@@ -1710,6 +2048,7 @@ class _ChatListScreenState extends State<ChatListScreen> {
       ),
       onTap: () => _openChat(user),
       onLongPress: () => unawaited(_showChatOptions(user)),
+      muteIndicator: _chatMuteIndicator(ChatMuteScope.privateChat, user),
     );
   }
 
@@ -1801,10 +2140,9 @@ class _ChatListScreenState extends State<ChatListScreen> {
   Future<void> _showPulseRequests() async {
     final service = PulseService.instance;
     service.markAllSeen();
-    await showModalBottomSheet<void>(
+    await _desktopCard<void>(
       context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
+      tall: true,
       builder: (sheetContext) => AnimatedBuilder(
         animation: service,
         builder: (context, _) {
@@ -2130,6 +2468,95 @@ class _ChatListScreenState extends State<ChatListScreen> {
         bottom: false,
         child: Column(
           children: [
+            if (widget.enigmaEnded && _showEnigmaEndNotice)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 12, 14, 4),
+                child: Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF111F32),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: FenyvoPalette.gold, width: 1.4),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(13),
+                            child: Image.asset(
+                              'assets/images/fenyvo_enigma_hood.png',
+                              height: 52,
+                              width: 52,
+                              fit: BoxFit.cover,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'ENIGMA',
+                                  style: TextStyle(
+                                    color: FenyvoPalette.gold,
+                                    fontSize: 12,
+                                    letterSpacing: 1.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  widget.enigmaPeerEnded
+                                      ? 'Собеседник завершил анонимный чат'
+                                      : 'Анонимный чат завершён',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Скрыть уведомление',
+                            onPressed: () =>
+                                setState(() => _showEnigmaEndNotice = false),
+                            icon: const Icon(
+                              Icons.close_rounded,
+                              color: FenyvoPalette.gold,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      const Text(
+                        'Сеанс закрыт для обоих участников. Старая ссылка больше не действует.',
+                        style: TextStyle(color: Colors.white70, fontSize: 12),
+                      ),
+                      const SizedBox(height: 10),
+                      FilledButton.icon(
+                        onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => const TemporaryContactScreen(),
+                          ),
+                        ),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: FenyvoPalette.gold,
+                          foregroundColor: const Color(0xFF0D1929),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(13),
+                          ),
+                        ),
+                        icon: const Icon(Icons.add_comment_rounded),
+                        label: const Text('Новый анонимный чат'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 14, 12, 12),
               child: Row(
@@ -2599,61 +3026,276 @@ class _ChatListScreenState extends State<ChatListScreen> {
   );
 
   Future<void> _showCommandActions() async {
-    final action = await showModalBottomSheet<String>(
-      context: context,
-      showDragHandle: true,
-      builder: (context) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 2, 12, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Padding(
-                padding: EdgeInsets.fromLTRB(12, 0, 12, 10),
-                child: Text(
-                  'FENYVO COMMAND',
-                  style: TextStyle(
-                    color: FenyvoPalette.gold,
-                    fontSize: 18,
-                    fontWeight: FontWeight.w900,
-                    letterSpacing: 1,
+    // Share one set of actions between the mobile sheet and desktop dialog.
+    Widget commandMenu(BuildContext context) => SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 2, 12, 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(12, 0, 12, 10),
+              child: Text(
+                'FENYVO COMMAND',
+                style: TextStyle(
+                  color: FenyvoPalette.gold,
+                  fontSize: 18,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: 1,
+                ),
+              ),
+            ),
+            ListTile(
+              leading: const Icon(
+                Icons.bolt_rounded,
+                color: FenyvoPalette.gold,
+              ),
+              title: Text(_tr('pulseRequests')),
+              subtitle: Text(_tr('pulseSubtitle')),
+              onTap: () => Navigator.pop(context, 'pulse'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.groups_rounded),
+              title: Text(_tr('createTeam')),
+              subtitle: Text(_tr('newGroupChat')),
+              onTap: () => Navigator.pop(context, 'group'),
+            ),
+            Container(
+              margin: const EdgeInsets.symmetric(vertical: 8),
+              decoration: BoxDecoration(
+                color: const Color(0xFF112239),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: FenyvoPalette.gold, width: 1.6),
+                boxShadow: [
+                  BoxShadow(
+                    color: FenyvoPalette.gold.withValues(alpha: 0.24),
+                    blurRadius: 18,
+                    spreadRadius: 1,
+                  ),
+                ],
+              ),
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(20),
+                  onTap: () => Navigator.pop(context, 'temporary'),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            Image.asset(
+                              'assets/images/fenyvo_enigma_hood.png',
+                              width: 68,
+                              height: 68,
+                              fit: BoxFit.contain,
+                              errorBuilder: (_, __, ___) => const Icon(
+                                Icons.privacy_tip_outlined,
+                                color: FenyvoPalette.gold,
+                                size: 48,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            const Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'ENIGMA',
+                                    style: TextStyle(
+                                      color: FenyvoPalette.gold,
+                                      fontWeight: FontWeight.w900,
+                                      fontSize: 19,
+                                      letterSpacing: 1.4,
+                                    ),
+                                  ),
+                                  SizedBox(height: 4),
+                                  Text(
+                                    'Временные и скрытые чаты',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF0D1929),
+                                border: Border.all(color: FenyvoPalette.gold),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: const Text(
+                                'НОВОЕ',
+                                style: TextStyle(
+                                  color: FenyvoPalette.gold,
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                            const Icon(
+                              Icons.chevron_right_rounded,
+                              color: FenyvoPalette.gold,
+                              size: 32,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 7),
+                        const Divider(color: FenyvoPalette.gold, height: 1),
+                        const SizedBox(height: 9),
+                        const Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Icon(
+                              Icons.shield_outlined,
+                              color: FenyvoPalette.gold,
+                              size: 16,
+                            ),
+                            Text('Анонимно', style: TextStyle(fontSize: 10)),
+                            Icon(
+                              Icons.timer_outlined,
+                              color: FenyvoPalette.gold,
+                              size: 16,
+                            ),
+                            Text(
+                              'Ограничено по времени',
+                              style: TextStyle(fontSize: 10),
+                            ),
+                            Icon(
+                              Icons.lock_outline,
+                              color: FenyvoPalette.gold,
+                              size: 16,
+                            ),
+                            Text('E2EE', style: TextStyle(fontSize: 10)),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: AnimatedBuilder(
+                            animation: TemporaryChatHub.instance,
+                            builder: (context, _) {
+                              final count =
+                                  TemporaryChatHub.instance.activeCount;
+                              final unread =
+                                  TemporaryChatHub.instance.unreadCount;
+                              final pending =
+                                  TemporaryChatHub.instance.pendingCount +
+                                  TemporaryChatHub
+                                      .instance
+                                      .incomingDirectInvites
+                                      .length;
+                              return TemporaryTrustText(
+                                pending > 0
+                                    ? '$count · $pending ждут'
+                                    : (unread > 0
+                                          ? '$count · $unread новых'
+                                          : '$count активных'),
+                                style: const TextStyle(
+                                  color: FenyvoPalette.gold,
+                                  fontSize: 11,
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
-              ListTile(
-                leading: const Icon(
-                  Icons.bolt_rounded,
-                  color: FenyvoPalette.gold,
-                ),
-                title: Text(_tr('pulseRequests')),
-                subtitle: Text(_tr('pulseSubtitle')),
-                onTap: () => Navigator.pop(context, 'pulse'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.groups_rounded),
-                title: Text(_tr('createTeam')),
-                subtitle: Text(_tr('newGroupChat')),
-                onTap: () => Navigator.pop(context, 'group'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.sync_rounded),
-                title: Text(_tr('refreshConnection')),
-                subtitle: Text(_tr('syncContactsEvents')),
-                onTap: () => Navigator.pop(context, 'refresh'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.tune_rounded),
-                title: Text(_tr('system')),
-                subtitle: Text(_tr('spartanSettings')),
-                onTap: () => Navigator.pop(context, 'settings'),
-              ),
-            ],
-          ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.sync_rounded),
+              title: Text(_tr('refreshConnection')),
+              subtitle: Text(_tr('syncContactsEvents')),
+              onTap: () => Navigator.pop(context, 'refresh'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.tune_rounded),
+              title: Text(_tr('system')),
+              subtitle: Text(_tr('spartanSettings')),
+              onTap: () => Navigator.pop(context, 'settings'),
+            ),
+          ],
         ),
       ),
     );
+
+    final desktopCommandMenu =
+        Theme.of(context).platform == TargetPlatform.windows;
+    final action = desktopCommandMenu
+        ? await showDialog<String>(
+            context: context,
+            builder: (dialogContext) => Dialog(
+              backgroundColor: const Color(0xFF1B304A),
+              insetPadding: const EdgeInsets.all(24),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: 600,
+                  maxHeight: MediaQuery.sizeOf(dialogContext).height * 0.82,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: IconButton(
+                        tooltip: 'Close',
+                        onPressed: () => Navigator.of(dialogContext).pop(),
+                        icon: const Icon(
+                          Icons.close_rounded,
+                          color: FenyvoPalette.gold,
+                        ),
+                      ),
+                    ),
+                    Flexible(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                        child: commandMenu(dialogContext),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          )
+        : await showModalBottomSheet<String>(
+            context: context,
+            showDragHandle: true,
+            builder: commandMenu,
+          );
     if (!mounted || action == null) return;
+    if (action == 'temporary') {
+      final socket = SocketService.instance;
+      if (!socket.isAuthenticated || socket.currentAccountId == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: TemporaryTrustText(
+              'Войдите в аккаунт, чтобы открыть временный контакт',
+            ),
+          ),
+        );
+        return;
+      }
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => const TemporaryContactScreen()),
+      );
+      return;
+    }
     if (action == 'pulse') await _showPulseRequests();
     if (action == 'group') await _openCreateGroup();
     if (action == 'refresh') await _refreshChats();
@@ -3100,6 +3742,34 @@ class _ChatListScreenState extends State<ChatListScreen> {
                       const SizedBox(height: 22),
                       const FenyvoBrand(compact: true),
                       const SizedBox(height: 34),
+                      // FENYVO COMMAND is available on desktop as well as mobile.
+                      Tooltip(
+                        message: 'FENYVO COMMAND · ENIGMA',
+                        child: InkWell(
+                          key: const ValueKey('fenyvo-desktop-command-button'),
+                          onTap: _showCommandActions,
+                          borderRadius: BorderRadius.circular(14),
+                          child: Container(
+                            width: 50,
+                            height: 50,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: FenyvoPalette.gold,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: const Color(0xFFE3C87C),
+                                width: 1.5,
+                              ),
+                            ),
+                            child: const Icon(
+                              Icons.shield_outlined,
+                              size: 28,
+                              color: FenyvoPalette.onGold,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
                       _railButton(
                         0,
                         Icons.chat_bubble_outline_rounded,

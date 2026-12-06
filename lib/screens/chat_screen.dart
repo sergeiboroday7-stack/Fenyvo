@@ -1,5 +1,15 @@
+import '../services/chat_mute_policy.dart';
+import '../services/fenyvo_sound_service.dart';
+import '../widgets/fenyvo_platform_card.dart';
+import '../widgets/fenyvo_centered_dialog.dart';
+
+import 'package:flutter/foundation.dart' as fenyvoPlatform;
+
+import '../widgets/fenyvo_circular_avatar_preview.dart';
 import '../services/app_visibility.dart';
+
 import 'package:fenyvo/services/crypto/private_e2ee_edit_protocol.dart';
+
 import '../features/messages/domain/private_external_text_policy.dart';
 import '../features/messages/data/private_voice_temp_cleanup_policy.dart';
 import '../features/messages/data/private_voice_temp_path_tracker.dart';
@@ -39,6 +49,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
 
 import '../features/messages/data/private_video_note_speed_settings.dart';
@@ -56,6 +67,10 @@ import '../services/legacy_media_regrant_result.dart';
 import '../services/legacy_media_regrant_client.dart';
 import '../widgets/legacy_media_regrant_dialog.dart';
 import '../services/socket_service.dart';
+import 'contact_link_screen.dart';
+import 'temporary_contact_screen.dart';
+import '../services/incoming_share_service.dart';
+import '../services/private_chat_message_links.dart';
 import '../services/call_service.dart';
 import '../services/call_history_service.dart';
 import '../services/pulse_service.dart';
@@ -97,8 +112,17 @@ String _chatText(String key, [Map<String, Object> values = const {}]) {
 
 class ChatScreen extends StatefulWidget {
   final String targetUser;
+  final IncomingSharePayload? initialShare;
 
-  const ChatScreen({super.key, required this.targetUser});
+  /// Only for a temporary invitation shared to another FENYVO chat.
+  final bool returnToTrustAfterShare;
+
+  const ChatScreen({
+    super.key,
+    required this.targetUser,
+    this.initialShare,
+    this.returnToTrustAfterShare = false,
+  });
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -106,9 +130,14 @@ class ChatScreen extends StatefulWidget {
 
 class _ChatScreenState extends State<ChatScreen>
     with SingleTickerProviderStateMixin {
+  bool get _canOpenPrivateMessageLink =>
+      SocketService.instance.isAuthenticated &&
+      SocketService.instance.currentAccountId != null;
+
   static final Map<String, String> _drafts = {};
   late final String _draftKey;
   final TextEditingController _messageController = TextEditingController();
+  bool _trustInviteInserted = false;
 
   final FocusNode _messageFocusNode = FocusNode();
   bool _emojiVisible = false;
@@ -463,6 +492,11 @@ class _ChatScreenState extends State<ChatScreen>
       return false;
     }
 
+    // Never capture keyboard input from another screen or dialog.
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      return false;
+    }
+
     final keyboard = HardwareKeyboard.instance;
 
     if (keyboard.isControlPressed ||
@@ -540,6 +574,11 @@ class _ChatScreenState extends State<ChatScreen>
     _messageController.selection = TextSelection.collapsed(
       offset: _messageController.text.length,
     );
+    if (widget.initialShare != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_confirmIncomingShare(widget.initialShare!));
+      });
+    }
 
     SocketService.instance.setActiveChatUser(widget.targetUser);
     _e2eeActive = SocketService.instance.isE2eeActiveWith(widget.targetUser);
@@ -751,9 +790,7 @@ class _ChatScreenState extends State<ChatScreen>
             debugPrint('Voice recorder shutdown failed: $error');
           }),
     );
-    unawaited(
-      HexInlineVoiceCoordinator.setVoiceRecordingActive(false),
-    );
+    unawaited(HexInlineVoiceCoordinator.setVoiceRecordingActive(false));
     unawaited(_voicePlayer.dispose());
 
     super.dispose();
@@ -812,6 +849,20 @@ class _ChatScreenState extends State<ChatScreen>
     });
   }
 
+  Future<void> _showAdaptiveContactAvatar() async {
+    final provider = _contactAvatarCachedImage;
+    if (!mounted || provider == null) return;
+    try {
+      await showDialog<void>(
+        context: context,
+        barrierColor: Colors.black87,
+        builder: (_) => FenyvoCircularAvatarPreview(image: provider),
+      );
+    } finally {
+      await provider.evict();
+    }
+  }
+
   Widget _buildContactAvatar() {
     final avatar = _contactAvatarBase64;
 
@@ -830,7 +881,10 @@ class _ChatScreenState extends State<ChatScreen>
       }
     }
 
-    final ImageProvider? imageProvider = _contactAvatarCachedImage;
+    final original = _contactAvatarCachedImage;
+    final ImageProvider? imageProvider = original == null
+        ? null
+        : ResizeImage(original, width: 128, allowUpscaling: false);
 
     final ringColor = _contactTrusted
         ? FenyvoPalette.gold
@@ -1686,22 +1740,26 @@ class _ChatScreenState extends State<ChatScreen>
       barrierDismissible: false,
       builder: (dialogContext) => AlertDialog(
         icon: const Icon(Icons.warning_amber_rounded, color: Colors.orange),
-        title: Text(_videoNoteText(
-          'Ошибка защищённого сообщения',
-          'Помилка захищеного повідомлення',
-          'Encrypted message error',
-        )),
-        content: Text(_videoNoteText(
-          'Сообщение не удалось расшифровать. Причиной может быть смена ключа '
-          'или несовместимая Signal-сессия. Проверьте новый номер безопасности '
-          'с собеседником по независимому каналу. Не подтверждайте несовпадающий номер.',
-          'Не вдалося розшифрувати повідомлення. Причиною може бути зміна ключа '
-          'або несумісна Signal-сесія. Перевірте новий номер безпеки '
-          'із співрозмовником через незалежний канал. Не підтверджуйте різні номери.',
-          'The message could not be decrypted. The key may have changed or '
-          'the Signal session may be incompatible. Verify the new safety number '
-          'with your contact over an independent channel. Do not approve a mismatch.',
-        )),
+        title: Text(
+          _videoNoteText(
+            'Ошибка защищённого сообщения',
+            'Помилка захищеного повідомлення',
+            'Encrypted message error',
+          ),
+        ),
+        content: Text(
+          _videoNoteText(
+            'Сообщение не удалось расшифровать. Причиной может быть смена ключа '
+                'или несовместимая Signal-сессия. Проверьте новый номер безопасности '
+                'с собеседником по независимому каналу. Не подтверждайте несовпадающий номер.',
+            'Не вдалося розшифрувати повідомлення. Причиною може бути зміна ключа '
+                'або несумісна Signal-сесія. Перевірте новий номер безпеки '
+                'із співрозмовником через незалежний канал. Не підтверджуйте різні номери.',
+            'The message could not be decrypted. The key may have changed or '
+                'the Signal session may be incompatible. Verify the new safety number '
+                'with your contact over an independent channel. Do not approve a mismatch.',
+          ),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
@@ -1710,11 +1768,13 @@ class _ChatScreenState extends State<ChatScreen>
           FilledButton.icon(
             onPressed: () => Navigator.pop(dialogContext, true),
             icon: const Icon(Icons.verified_user_outlined),
-            label: Text(_videoNoteText(
-              'Проверить новый ключ',
-              'Перевірити новий ключ',
-              'Verify new key',
-            )),
+            label: Text(
+              _videoNoteText(
+                'Проверить новый ключ',
+                'Перевірити новий ключ',
+                'Verify new key',
+              ),
+            ),
           ),
         ],
       ),
@@ -1780,22 +1840,27 @@ class _ChatScreenState extends State<ChatScreen>
         barrierDismissible: false,
         builder: (dialogContext) => StatefulBuilder(
           builder: (dialogContext, updateDialog) => AlertDialog(
-            title: Text(_videoNoteText(
-              'Проверка нового ключа', 'Перевірка нового ключа',
-              'Verify new key',
-            )),
+            title: Text(
+              _videoNoteText(
+                'Проверка нового ключа',
+                'Перевірка нового ключа',
+                'Verify new key',
+              ),
+            ),
             content: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(_videoNoteText(
-                    'Сравните этот номер с номером контакта по независимому каналу. '
-                    'Если номера не совпадают, отмените восстановление.',
-                    'Порівняйте цей номер із номером контакту через незалежний канал. '
-                    'Якщо номери не збігаються, скасуйте відновлення.',
-                    'Compare this number with your contact using an independent channel. '
-                    'Cancel if the numbers do not match.',
-                  )),
+                  Text(
+                    _videoNoteText(
+                      'Сравните этот номер с номером контакта по независимому каналу. '
+                          'Если номера не совпадают, отмените восстановление.',
+                      'Порівняйте цей номер із номером контакту через незалежний канал. '
+                          'Якщо номери не збігаються, скасуйте відновлення.',
+                      'Compare this number with your contact using an independent channel. '
+                          'Cancel if the numbers do not match.',
+                    ),
+                  ),
                   const SizedBox(height: 12),
                   QrImageView(
                     data: candidate.scannable,
@@ -1804,15 +1869,21 @@ class _ChatScreenState extends State<ChatScreen>
                     backgroundColor: Colors.white,
                   ),
                   const SizedBox(height: 12),
-                  SelectableText(candidate.display, textAlign: TextAlign.center),
+                  SelectableText(
+                    candidate.display,
+                    textAlign: TextAlign.center,
+                  ),
                   CheckboxListTile(
                     value: compared,
-                    onChanged: (value) => updateDialog(() => compared = value == true),
-                    title: Text(_videoNoteText(
-                      'Я лично проверил совпадение номеров',
-                      'Я особисто перевірив збіг номерів',
-                      'I independently verified the numbers match',
-                    )),
+                    onChanged: (value) =>
+                        updateDialog(() => compared = value == true),
+                    title: Text(
+                      _videoNoteText(
+                        'Я лично проверил совпадение номеров',
+                        'Я особисто перевірив збіг номерів',
+                        'I independently verified the numbers match',
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -1826,23 +1897,33 @@ class _ChatScreenState extends State<ChatScreen>
                 onPressed: compared
                     ? () => Navigator.pop(dialogContext, true)
                     : null,
-                child: Text(_videoNoteText(
-                  'Подтвердить ключ', 'Підтвердити ключ', 'Confirm key',
-                )),
+                child: Text(
+                  _videoNoteText(
+                    'Подтвердить ключ',
+                    'Підтвердити ключ',
+                    'Confirm key',
+                  ),
+                ),
               ),
             ],
           ),
         ),
       );
-      if (approved != true || !mounted ||
+      if (approved != true ||
+          !mounted ||
           SocketService.instance.currentUser?.trim() != owner ||
-          !SocketService.instance.isAuthenticated) return;
+          !SocketService.instance.isAuthenticated)
+        return;
 
       await SignalE2eeService.instance.acceptVerifiedRemoteBundle(
-        peer, bundle, candidate.display,
+        peer,
+        bundle,
+        candidate.display,
       );
       await E2eeSettingsService.instance.setFingerprintVerified(
-        owner, peer, candidate.display,
+        owner,
+        peer,
+        candidate.display,
       );
       if (!mounted || SocketService.instance.currentUser?.trim() != owner) {
         return;
@@ -1851,18 +1932,22 @@ class _ChatScreenState extends State<ChatScreen>
         _e2eeVerified = true;
         _e2eeKeyChanged = false;
       });
-      _showE2eeNotice(_videoNoteText(
-        'Новая защищённая сессия создана',
-        'Нову захищену сесію створено',
-        'New encrypted session established',
-      ));
+      _showE2eeNotice(
+        _videoNoteText(
+          'Новая защищённая сессия создана',
+          'Нову захищену сесію створено',
+          'New encrypted session established',
+        ),
+      );
     } catch (_) {
       if (mounted) {
-        _showE2eeNotice(_videoNoteText(
-          'Восстановление E2EE не удалось. Ключи не подтверждены.',
-          'Не вдалося відновити E2EE. Ключі не підтверджено.',
-          'E2EE recovery failed. Keys were not verified.',
-        ));
+        _showE2eeNotice(
+          _videoNoteText(
+            'Восстановление E2EE не удалось. Ключи не подтверждены.',
+            'Не вдалося відновити E2EE. Ключі не підтверджено.',
+            'E2EE recovery failed. Keys were not verified.',
+          ),
+        );
       }
     }
   }
@@ -1942,9 +2027,9 @@ class _ChatScreenState extends State<ChatScreen>
                 Navigator.pop(context, false);
                 unawaited(_showVerifiedE2eeRecovery());
               },
-              child: Text(_videoNoteText(
-                'Новый ключ', 'Новий ключ', 'New key',
-              )),
+              child: Text(
+                _videoNoteText('Новый ключ', 'Новий ключ', 'New key'),
+              ),
             ),
             TextButton(
               onPressed: () => Navigator.pop(context, false),
@@ -2037,7 +2122,8 @@ class _ChatScreenState extends State<ChatScreen>
     // Local-only Signal decrypt failure. Never change trust based on this event.
     if (type == 'e2ee_local_decrypt_failure' &&
         data['peer']?.toString().trim() == widget.targetUser &&
-        !_e2eeDecryptWarningShown && mounted) {
+        !_e2eeDecryptWarningShown &&
+        mounted) {
       _e2eeDecryptWarningShown = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -2239,6 +2325,7 @@ class _ChatScreenState extends State<ChatScreen>
                 _messageController.selection = TextSelection.collapsed(
                   offset: suggestion.length,
                 );
+                if (mounted) setState(() {});
               },
             ),
           ),
@@ -2538,16 +2625,14 @@ class _ChatScreenState extends State<ChatScreen>
                 mounted &&
                 SocketService.instance.currentUser?.trim() == owner &&
                 widget.targetUser.trim() == peer) {
-              final confirmed = StorageService.getMessagesVisibleForOwner(
-                owner,
-                peer,
-              ).any(
-                (item) =>
-                    item['id']?.toString().trim() == targetId &&
-                    item['from']?.toString().trim() == owner &&
-                    item['to']?.toString().trim() == peer &&
-                    item['lastEditEventId']?.toString().trim() == eventId,
-              );
+              final confirmed =
+                  StorageService.getMessagesVisibleForOwner(owner, peer).any(
+                    (item) =>
+                        item['id']?.toString().trim() == targetId &&
+                        item['from']?.toString().trim() == owner &&
+                        item['to']?.toString().trim() == peer &&
+                        item['lastEditEventId']?.toString().trim() == eventId,
+                  );
 
               if (confirmed) {
                 _loadMessages();
@@ -2568,8 +2653,7 @@ class _ChatScreenState extends State<ChatScreen>
               }
 
               final reply = item['replyTo'];
-              if (reply is Map &&
-                  reply['id']?.toString().trim() == targetId) {
+              if (reply is Map && reply['id']?.toString().trim() == targetId) {
                 item['replyTo'] = {
                   ...Map<String, dynamic>.from(reply),
                   'text': operation['newText'],
@@ -2601,8 +2685,7 @@ class _ChatScreenState extends State<ChatScreen>
           targetId.isEmpty ||
           authenticatedFrom.isEmpty ||
           from != authenticatedFrom ||
-          !((from == peer && to == owner) ||
-              (from == owner && to == peer))) {
+          !((from == peer && to == owner) || (from == owner && to == peer))) {
         return;
       }
 
@@ -2660,7 +2743,8 @@ class _ChatScreenState extends State<ChatScreen>
             },
           );
 
-          if (!saved || !mounted ||
+          if (!saved ||
+              !mounted ||
               SocketService.instance.currentUser?.trim() != owner ||
               widget.targetUser.trim() != peer) {
             // SocketService may already have applied the Signal edit.
@@ -2669,17 +2753,15 @@ class _ChatScreenState extends State<ChatScreen>
                 mounted &&
                 SocketService.instance.currentUser?.trim() == owner &&
                 widget.targetUser.trim() == peer) {
-              final confirmed = StorageService.getMessagesVisibleForOwner(
-                owner,
-                peer,
-              ).any(
-                (item) =>
-                    item['id']?.toString().trim() == targetId &&
-                    item['from']?.toString().trim() == from &&
-                    item['to']?.toString().trim() == to &&
-                    item['lastEditEventId']?.toString().trim() ==
-                        data['id']?.toString().trim(),
-              );
+              final confirmed =
+                  StorageService.getMessagesVisibleForOwner(owner, peer).any(
+                    (item) =>
+                        item['id']?.toString().trim() == targetId &&
+                        item['from']?.toString().trim() == from &&
+                        item['to']?.toString().trim() == to &&
+                        item['lastEditEventId']?.toString().trim() ==
+                            data['id']?.toString().trim(),
+                  );
               if (confirmed) {
                 _loadMessages();
               }
@@ -2699,8 +2781,7 @@ class _ChatScreenState extends State<ChatScreen>
               }
 
               final reply = item['replyTo'];
-              if (reply is Map &&
-                  reply['id']?.toString().trim() == targetId) {
+              if (reply is Map && reply['id']?.toString().trim() == targetId) {
                 item['replyTo'] = {
                   ...Map<String, dynamic>.from(reply),
                   'text': data['newText'],
@@ -2775,16 +2856,6 @@ class _ChatScreenState extends State<ChatScreen>
                   _replyToMessage = null;
                 }
               });
-
-              if (from == currentUser) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Сообщение удалено без следов'),
-                    backgroundColor: FenyvoPalette.surface,
-                    duration: Duration(milliseconds: 1100),
-                  ),
-                );
-              }
             })
             .catchError((Object error, StackTrace stack) {
               debugPrint('Guarded chat delete persistence failed: $error');
@@ -3293,7 +3364,7 @@ class _ChatScreenState extends State<ChatScreen>
   Future<void> _showPrivateAttachmentMenu() async {
     if (_sendingPrivateMedia || _isRecordingVoice) return;
 
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
       context: context,
       backgroundColor: FenyvoPalette.surface,
       showDragHandle: true,
@@ -3350,6 +3421,97 @@ class _ChatScreenState extends State<ChatScreen>
         );
       },
     );
+  }
+
+  Future<void> _confirmIncomingShare(IncomingSharePayload share) async {
+    if (!mounted) return;
+    final accept = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Отправить для ${widget.targetUser}?'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (share.images.isNotEmpty) ...[
+                Text('Изображений: ${share.images.length}'),
+                const SizedBox(height: 8),
+                Image.file(
+                  File(share.images.first.path),
+                  height: 160,
+                  errorBuilder: (_, __, ___) =>
+                      const Text('Предпросмотр недоступен'),
+                ),
+                const SizedBox(height: 8),
+              ],
+              if (share.text.isNotEmpty) ...[
+                const Text('Текст:'),
+                SelectableText(share.text, maxLines: 5),
+              ],
+              const SizedBox(height: 8),
+              Text(
+                share.images.isNotEmpty
+                    ? 'После подтверждения фотографии отправятся через E2EE. '
+                          'Текст, если есть, появится в поле ввода.'
+                    : 'Текст появится в поле ввода. Отправку подтвердите кнопкой сообщения.',
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(
+              share.images.isNotEmpty
+                  ? 'Отправить изображения'
+                  : 'Вставить в чат',
+            ),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || accept != true) return;
+    if (_contactBlocked) {
+      _privateMediaSnack(_chatText('unblockFirst'));
+      return;
+    }
+    if (share.images.isNotEmpty &&
+        !SocketService.instance.isE2eeActiveWith(widget.targetUser)) {
+      _privateMediaSnack('Защищённая сессия ещё не готова. Отправка отменена.');
+      return;
+    }
+    if (share.images.isNotEmpty && _sendingPrivateMedia) return;
+    for (final image in share.images) {
+      if (!mounted ||
+          !SocketService.instance.isAuthenticated ||
+          !SocketService.instance.isE2eeActiveWith(widget.targetUser))
+        return;
+      await _sendPrivateMediaFile(
+        messageType: 'image',
+        path: image.path,
+        fileName: image.fileName,
+        mimeType: image.mimeType,
+        text: '📷 ${_chatText('photo')}',
+        maxBytes: 20 * 1024 * 1024,
+      );
+    }
+    if (!mounted || share.text.isEmpty) return;
+    if (widget.returnToTrustAfterShare) _trustInviteInserted = true;
+    final existing = _messageController.text;
+    _messageController.text = existing.isEmpty
+        ? share.text
+        : '$existing\n${share.text}';
+    _messageController.selection = TextSelection.collapsed(
+      offset: _messageController.text.length,
+    );
+    // Setting controller.text in code does not call TextField.onChanged.
+    // Refresh the composer so the Send action replaces the voice recorder.
+    if (mounted) setState(() {});
   }
 
   Future<void> _pickPrivateImage() async {
@@ -4623,10 +4785,8 @@ class _ChatScreenState extends State<ChatScreen>
     required List<int> options,
     required String Function(int) labelBuilder,
   }) {
-    return showModalBottomSheet<int>(
+    return _showFenyvoSettingsCard<int>(
       context: context,
-      backgroundColor: FenyvoPalette.surface,
-      showDragHandle: true,
       builder: (sheetContext) {
         return SafeArea(
           child: Column(
@@ -4636,10 +4796,7 @@ class _ChatScreenState extends State<ChatScreen>
                 padding: const EdgeInsets.fromLTRB(20, 4, 20, 10),
                 child: Row(
                   children: [
-                    const Icon(
-                      Icons.timer_outlined,
-                      color: FenyvoPalette.gold,
-                    ),
+                    const Icon(Icons.timer_outlined, color: FenyvoPalette.gold),
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
@@ -4677,11 +4834,29 @@ class _ChatScreenState extends State<ChatScreen>
     );
   }
 
-  Future<void> _showAutoDeleteSettings() async {
-    final setting = await showModalBottomSheet<String>(
+  Future<T?> _showFenyvoSettingsCard<T>({
+    required BuildContext context,
+    required WidgetBuilder builder,
+  }) {
+    if (fenyvoPlatform.defaultTargetPlatform ==
+        fenyvoPlatform.TargetPlatform.windows) {
+      return FenyvoCenteredDialog.open<T>(
+        context: context,
+        builder: builder,
+        scrollable: true,
+      );
+    }
+    return showModalBottomSheet<T>(
       context: context,
       backgroundColor: FenyvoPalette.surface,
       showDragHandle: true,
+      builder: builder,
+    );
+  }
+
+  Future<void> _showAutoDeleteSettings() async {
+    final setting = await _showFenyvoSettingsCard<String>(
+      context: context,
       builder: (sheetContext) {
         return SafeArea(
           child: Column(
@@ -4852,19 +5027,57 @@ class _ChatScreenState extends State<ChatScreen>
       }
     }
 
-    SocketService.instance.sendMessage(
+    final inviteText = widget.initialShare?.text.trim() ?? '';
+    final inviteMatch = RegExp(
+      r'https://fenyvo\.com/t/([a-fA-F0-9]{64})(?:\s|$)',
+    ).firstMatch(inviteText);
+    final enigmaInviteToken =
+        widget.returnToTrustAfterShare &&
+            _trustInviteInserted &&
+            inviteMatch != null &&
+            text == inviteText
+        ? inviteMatch.group(1)?.toLowerCase()
+        : null;
+
+    final enigmaCandidateMessageId = SocketService.instance.sendMessage(
       widget.targetUser,
       text,
       replyTo: replyTo,
       autoDeleteAfterReadSeconds: _autoDeleteSeconds,
       autoDeleteUnreadSeconds: _unreadAutoDeleteSeconds,
+      enigmaInviteToken: enigmaInviteToken,
     );
+    if (enigmaCandidateMessageId.isNotEmpty) {
+      unawaited(
+        FenyvoSoundService.instance.playChat(
+          FenyvoSound.sent,
+          scope: ChatMuteScope.privateChat,
+          chatId: widget.targetUser,
+          eventCurrent: () => mounted,
+        ),
+      );
+    }
 
+    // Retain the outgoing ID for a future authenticated ENIGMA binding.
+    // Empty IDs are never treated as a successfully queued invitation.
     if (!wasConnected && mounted) {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(_chatText('messageQueued'))));
     }
 
+    // Returning to Trust is a navigation decision, not proof that the
+    // recipient has received or decrypted the message. sendMessage() already
+    // handles secure transport / offline queuing; do not require an active
+    // socket or E2EE state here, or the return silently fails.
+    final returnToTrust =
+        enigmaCandidateMessageId.isNotEmpty &&
+        widget.returnToTrustAfterShare &&
+        _trustInviteInserted &&
+        widget.initialShare != null &&
+        widget.initialShare!.images.isEmpty &&
+        widget.initialShare!.text.trim().isNotEmpty &&
+        text.contains(widget.initialShare!.text.trim());
+    if (returnToTrust) _trustInviteInserted = false;
     _messageController.clear();
 
     if (mounted) {
@@ -4873,9 +5086,18 @@ class _ChatScreenState extends State<ChatScreen>
       });
     }
 
-    _focusMessageComposer();
+    if (returnToTrust) {
+      // sendMessage has queued the outgoing text locally, not confirmed remote
+      // delivery. Return to Trust without claiming delivery was successful.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) Navigator.of(context).pop(true);
+      });
+    } else {
+      _focusMessageComposer();
+    }
   }
 
+  // ========================================
   // ========================================
   // \u041E\u0422\u0412\u0415\u0422 \u041D\u0410 \u0421\u041E\u041E\u0411\u0429\u0415\u041D\u0418\u0415
   // ========================================
@@ -5022,6 +5244,16 @@ class _ChatScreenState extends State<ChatScreen>
 
       if (owner.isNotEmpty && peer.isNotEmpty && validParticipants) {
         final selectedReaction = reactions[owner];
+        if (selectedReaction != null) {
+          unawaited(
+            FenyvoSoundService.instance.playChat(
+              FenyvoSound.reaction,
+              scope: ChatMuteScope.privateChat,
+              chatId: widget.targetUser,
+              eventCurrent: () => mounted,
+            ),
+          );
+        }
         unawaited(
           StorageService.mutateMessagesDurably(owner, peer, (current) {
             for (final stored in current) {
@@ -5582,7 +5814,9 @@ class _ChatScreenState extends State<ChatScreen>
     var isLoading = false;
     String? errorText = initialError;
 
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
+      scrollable: false,
+      maxWidth: 620,
       context: context,
       useRootNavigator: true,
       isScrollControlled: true,
@@ -6118,7 +6352,7 @@ class _ChatScreenState extends State<ChatScreen>
       return;
     }
 
-    final newText = await showModalBottomSheet<String>(
+    final newText = await showFenyvoPlatformCard<String>(
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
@@ -6303,7 +6537,7 @@ class _ChatScreenState extends State<ChatScreen>
       return;
     }
 
-    final confirmed = await showModalBottomSheet<bool>(
+    final confirmed = await showFenyvoPlatformCard<bool>(
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
@@ -6508,7 +6742,7 @@ class _ChatScreenState extends State<ChatScreen>
       return;
     }
 
-    final confirmed = await showModalBottomSheet<bool>(
+    final confirmed = await showFenyvoPlatformCard<bool>(
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
@@ -7023,9 +7257,7 @@ class _ChatScreenState extends State<ChatScreen>
                               },
                             ),
                             // FENYVO_MEDIA_DOWNLOAD_MENU_974
-                            if (message['messageType']
-                                        ?.toString()
-                                        .trim() ==
+                            if (message['messageType']?.toString().trim() ==
                                     'voice' ||
                                 const <String>[
                                   'image',
@@ -7034,9 +7266,7 @@ class _ChatScreenState extends State<ChatScreen>
                                   'document',
                                   'audio',
                                 ].contains(
-                                  PrivateAttachmentHelpers.messageType(
-                                    message,
-                                  ),
+                                  PrivateAttachmentHelpers.messageType(message),
                                 )) ...[
                               Divider(
                                 height: 1,
@@ -7685,7 +7915,7 @@ class _ChatScreenState extends State<ChatScreen>
       await _showTrustExplanation(firstTime: true);
       if (!mounted) return;
     }
-    final action = await showModalBottomSheet<String>(
+    final action = await showFenyvoPlatformCard<String>(
       context: context,
       backgroundColor: FenyvoPalette.surface,
       showDragHandle: true,
@@ -7988,7 +8218,9 @@ class _ChatScreenState extends State<ChatScreen>
     var video = false;
     var windowMinutes = 60;
 
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
+      scrollable: false,
+      maxWidth: 600,
       context: context,
       isScrollControlled: true,
       backgroundColor: FenyvoPalette.surface,
@@ -8366,7 +8598,10 @@ class _ChatScreenState extends State<ChatScreen>
           titleSpacing: Platform.isWindows ? 22 : 0,
           title: Row(
             children: [
-              _buildContactAvatar(),
+              GestureDetector(
+                onTap: _showAdaptiveContactAvatar,
+                child: _buildContactAvatar(),
+              ),
 
               const SizedBox(width: 10),
 
@@ -8576,14 +8811,19 @@ class _ChatScreenState extends State<ChatScreen>
                     value: 'e2ee_recovery',
                     child: Row(
                       children: [
-                        const Icon(Icons.security_rounded, color: Colors.orange),
+                        const Icon(
+                          Icons.security_rounded,
+                          color: Colors.orange,
+                        ),
                         const SizedBox(width: 12),
                         Expanded(
-                          child: Text(_videoNoteText(
-                            'Восстановить E2EE (проверка нового ключа)',
-                            'Відновити E2EE (перевірка нового ключа)',
-                            'Recover E2EE (verify new key)',
-                          )),
+                          child: Text(
+                            _videoNoteText(
+                              'Восстановить E2EE (проверка нового ключа)',
+                              'Відновити E2EE (перевірка нового ключа)',
+                              'Recover E2EE (verify new key)',
+                            ),
+                          ),
                         ),
                       ],
                     ),

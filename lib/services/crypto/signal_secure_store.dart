@@ -21,10 +21,15 @@ class SignalSecureStore
         PreKeyStore,
         SignedPreKeyStore,
         KyberPreKeyStore {
-  SignalSecureStore(this.localUsername);
+  SignalSecureStore(this.localUsername) : _storage = _SignalStorageBackend();
+
+  /// Experimental transaction-only store. Never falls back to platform keys.
+  /// The caller owns the staged map and must commit it together with receipts.
+  SignalSecureStore.stagedTemporary(this.localUsername, Map<String, String> staged)
+    : _storage = _SignalStorageBackend.staged(localUsername, staged);
 
   final String localUsername;
-  final FlutterSecureStorage _storage = const FlutterSecureStorage();
+  final _SignalStorageBackend _storage;
 
   String get _scope => base64Url.encode(utf8.encode(localUsername.trim()));
   String _key(String kind, Object id) => 'spartan_signal_v2.$_scope.$kind.$id';
@@ -788,6 +793,58 @@ class SignalSecureStore
 
   @override
   Future<List<int>> getAllKyberPreKeyIds() => _readIds('kyber_prekey');
+}
+
+/// Platform backend for existing users, isolated staged backend for ENIGMA.
+class _SignalStorageBackend {
+  _SignalStorageBackend() : _staged = null, _prefix = null;
+  _SignalStorageBackend.staged(String scope, Map<String, String> staged)
+    : _staged = staged,
+      _prefix = 'spartan_signal_v2.${base64Url.encode(utf8.encode(scope))}.' {
+    if (!RegExp(r'^temp-account:[A-Za-z0-9_=-]+:temp:[a-f0-9]{48}:(owner|guest)$')
+        .hasMatch(scope) || staged.entries.any((entry) { if (entry.key.startsWith(_prefix!)) return false; if (entry.key != 'enigma_v2_incoming_watermark' && entry.key != 'enigma_v2_outgoing_watermark') return true; final value = int.tryParse(entry.value); return value == null || value < 0 || value > 9007199254740991 || value.toString() != entry.value; })) {
+      throw const FormatException('Invalid staged Signal scope');
+    }
+  }
+  final Map<String, String>? _staged;
+  final String? _prefix;
+  static const _platform = FlutterSecureStorage();
+
+  void _check(String key) {
+    if (_prefix != null && !key.startsWith(_prefix)) {
+      throw StateError('Staged Signal scope mismatch');
+    }
+  }
+
+  Future<String?> read({required String key}) async {
+    _check(key);
+    if (_staged != null) return _staged[key];
+    return _platform.read(key: key);
+  }
+
+  Future<void> write({required String key, required String value}) async {
+    _check(key);
+    if (_staged != null) {
+      _staged[key] = value;
+      return;
+    }
+    await _platform.write(key: key, value: value);
+  }
+
+  Future<bool> containsKey({required String key}) async {
+    _check(key);
+    if (_staged != null) return _staged.containsKey(key);
+    return _platform.containsKey(key: key);
+  }
+
+  Future<void> delete({required String key}) async {
+    _check(key);
+    if (_staged != null) {
+      _staged.remove(key);
+      return;
+    }
+    await _platform.delete(key: key);
+  }
 }
 
 /// In-memory receive attempt: only the authenticated ratchet snapshot is committed.

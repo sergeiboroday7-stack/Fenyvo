@@ -12,6 +12,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'services/storage_service.dart';
 import 'services/contact_link_service.dart';
+import 'services/incoming_share_service.dart';
 import 'services/app_language_service.dart';
 import 'services/notification_service.dart';
 import 'services/firebase_messaging_service.dart';
@@ -28,6 +29,7 @@ import 'screens/splash_screen.dart';
 import 'theme/fenyvo_theme.dart';
 import 'widgets/app_update_host.dart';
 import 'services/windows_update_ready_service.dart';
+import 'services/temporary_chat_hub.dart';
 
 class FenyvoRouteDiagnostics extends NavigatorObserver {
   @override
@@ -91,6 +93,7 @@ Future<void> main(List<String> args) async {
 
   if (!Platform.isWindows) {
     await ContactLinkService.instance.initialize();
+    await IncomingShareService.instance.initialize();
   }
 
   AppVisibility.instance.initialize();
@@ -116,6 +119,7 @@ Future<void> main(List<String> args) async {
     WindowsUpdateReadyService.initialize(args);
   }
 
+  TemporaryChatHub.instance.attach();
   runApp(const FenyvoChatApp());
 }
 

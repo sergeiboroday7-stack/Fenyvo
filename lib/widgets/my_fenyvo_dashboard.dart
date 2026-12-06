@@ -1,3 +1,5 @@
+import 'fenyvo_platform_card.dart';
+
 import 'package:flutter/material.dart';
 
 import '../theme/fenyvo_theme.dart';
@@ -15,6 +17,7 @@ class MyFenyvoDashboard extends StatelessWidget {
     required this.birthDate,
     required this.uploadingAvatar,
     required this.onAvatarTap,
+    this.onAvatarEdit,
     required this.onEditProfile,
     required this.onOpenContact,
     required this.onOpenAppearance,
@@ -30,6 +33,7 @@ class MyFenyvoDashboard extends StatelessWidget {
   final String birthDate;
   final bool uploadingAvatar;
   final VoidCallback onAvatarTap;
+  final VoidCallback? onAvatarEdit;
   final VoidCallback onEditProfile;
   final VoidCallback onOpenContact;
   final VoidCallback onOpenAppearance;
@@ -94,21 +98,26 @@ class MyFenyvoDashboard extends StatelessWidget {
                           Positioned(
                             right: -2,
                             bottom: 2,
-                            child: Container(
-                              width: 34,
-                              height: 34,
-                              decoration: BoxDecoration(
-                                color: FenyvoPalette.gold,
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: FenyvoPalette.canvasDeep,
-                                  width: 3,
+                            child: GestureDetector(
+                              key: const ValueKey('my-fenyvo-avatar-edit'),
+                              behavior: HitTestBehavior.opaque,
+                              onTap: onAvatarEdit ?? onAvatarTap,
+                              child: Container(
+                                width: 34,
+                                height: 34,
+                                decoration: BoxDecoration(
+                                  color: FenyvoPalette.gold,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: FenyvoPalette.canvasDeep,
+                                    width: 3,
+                                  ),
                                 ),
-                              ),
-                              child: const Icon(
-                                Icons.camera_alt_rounded,
-                                color: FenyvoPalette.onGold,
-                                size: 17,
+                                child: const Icon(
+                                  Icons.camera_alt_rounded,
+                                  color: FenyvoPalette.onGold,
+                                  size: 17,
+                                ),
                               ),
                             ),
                           ),
@@ -273,7 +282,7 @@ class MyFenyvoDashboard extends StatelessWidget {
                       'dashboardProfileSubtitle',
                     ),
                     onTap: () {
-                      showModalBottomSheet<void>(
+                      showFenyvoPlatformCard<void>(
                         context: context,
                         showDragHandle: true,
                         builder: (sheetContext) => SafeArea(

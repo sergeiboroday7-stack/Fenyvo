@@ -1,3 +1,5 @@
+import 'fenyvo_platform_card.dart';
+
 import 'dart:async';
 import 'dart:io';
 
@@ -123,7 +125,9 @@ class _AppUpdateHostState extends State<AppUpdateHost>
     _dialogOpen = true;
     final copy = _UpdateCopy.forLanguage(_languageCode);
     final required = check.updateRequired;
-    final action = await showModalBottomSheet<_UpdateAction>(
+    final action = await showFenyvoPlatformCard<_UpdateAction>(
+      scrollable: false,
+      maxWidth: 540,
       context: context,
       useRootNavigator: true,
       isScrollControlled: true,
@@ -206,7 +210,9 @@ class _AppUpdateHostState extends State<AppUpdateHost>
     if (context == null || _dialogOpen) return;
     _dialogOpen = true;
     final copy = _UpdateCopy.forLanguage(_languageCode);
-    await showModalBottomSheet<_UpdateAction>(
+    await showFenyvoPlatformCard<_UpdateAction>(
+      scrollable: false,
+      maxWidth: 540,
       context: context,
       useRootNavigator: true,
       isScrollControlled: true,

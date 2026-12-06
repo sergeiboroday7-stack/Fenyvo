@@ -1,3 +1,10 @@
+import '../services/chat_mute_policy.dart';
+import '../services/fenyvo_sound_service.dart';
+import '../widgets/fenyvo_profile_avatar.dart';
+
+import 'dart:convert';
+
+import '../widgets/fenyvo_platform_card.dart';
 import '../services/app_language_service.dart';
 import '../main.dart';
 import '../theme/fenyvo_theme.dart';
@@ -594,7 +601,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   }
 
   Future<void> _showGroupCallOptions() async {
-    final action = await showModalBottomSheet<String>(
+    final action = await showFenyvoPlatformCard<String>(
       context: context,
       builder: (sheetContext) => SafeArea(
         child: Column(
@@ -1202,7 +1209,8 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
       return;
     }
 
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
+      scrollable: false,
       context: context,
       backgroundColor: FenyvoPalette.surface,
       isScrollControlled: true,
@@ -2185,7 +2193,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   Future<void> _showAttachmentMenu() async {
     if (_sending) return;
 
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
       context: context,
       backgroundColor: FenyvoPalette.surface,
       showDragHandle: true,
@@ -2892,6 +2900,14 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     _stopGroupTyping();
 
     SocketService.instance.sendGroupMessage(_groupId, text, replyTo: replyTo);
+    unawaited(
+      FenyvoSoundService.instance.playChat(
+        FenyvoSound.sent,
+        scope: ChatMuteScope.groupChat,
+        chatId: _groupId,
+        eventCurrent: () => mounted,
+      ),
+    );
 
     _messageFocusNode.requestFocus();
   }
@@ -3098,6 +3114,17 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
       messageId: id,
       reaction: reaction,
     );
+    if (SocketService.instance.isConnected &&
+        _messageReactions(message)[_currentUser] != reaction) {
+      unawaited(
+        FenyvoSoundService.instance.playChat(
+          FenyvoSound.reaction,
+          scope: ChatMuteScope.groupChat,
+          chatId: _groupId,
+          eventCurrent: () => mounted,
+        ),
+      );
+    }
   }
 
   Future<void> _showReactionPicker(Map<String, dynamic> message) async {
@@ -3107,7 +3134,8 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
 
     final selectedReaction = _messageReactions(message)[_currentUser] ?? '';
 
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
+      scrollable: false,
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
@@ -3236,7 +3264,8 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     final isMe = message['from']?.toString().trim() == _currentUser;
     final canEdit = isMe && _messageType(message) == 'text';
 
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
+      scrollable: false,
       context: context,
       backgroundColor: FenyvoPalette.surface,
       showDragHandle: true,
@@ -3393,11 +3422,24 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     });
   }
 
+  ImageProvider? _groupMemberAvatarImage(String username) {
+    final raw = StorageService.getAvatar(username);
+    if (raw == null || raw.isEmpty) return null;
+
+    try {
+      final bytes = base64Decode(raw);
+      return bytes.isEmpty ? null : MemoryImage(bytes);
+    } catch (_) {
+      return null;
+    }
+  }
+
   void _showMembers() {
     final members = _members();
     final creator = _group['createdBy']?.toString().trim() ?? '';
 
-    showModalBottomSheet<void>(
+    showFenyvoPlatformCard<void>(
+      scrollable: false,
       context: context,
       backgroundColor: FenyvoPalette.canvas,
       showDragHandle: true,
@@ -3436,9 +3478,11 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                       final member = members[index];
 
                       return ListTile(
-                        leading: CircleAvatar(
+                        leading: FenyvoProfileAvatar(
+                          image: _groupMemberAvatarImage(member),
+                          radius: 20,
                           backgroundColor: FenyvoPalette.surface,
-                          child: Text(
+                          fallback: Text(
                             member.isEmpty ? '?' : member[0].toUpperCase(),
                             style: const TextStyle(
                               color: _gold,

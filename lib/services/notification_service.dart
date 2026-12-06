@@ -4,7 +4,9 @@ import 'dart:io';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import 'app_visibility.dart';
+import 'app_language_service.dart';
 import 'native_call_notification_language.dart';
+import 'background_push_tap_route.dart';
 
 class NotificationService {
   NotificationService._();
@@ -71,7 +73,7 @@ class NotificationService {
 
           print(
             '🔔 Приложение открыто через уведомление: '
-            '$payload',
+            '${BackgroundPushTapRoute.isLocalRoute(payload) ? "[protected]" : payload}',
           );
         }
       }
@@ -83,6 +85,36 @@ class NotificationService {
             AndroidFlutterLocalNotificationsPlugin
           >();
 
+      await androidPlugin?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          'spartan_messages_v2',
+          'FENYVO',
+          importance: Importance.max,
+          playSound: true,
+          sound: RawResourceAndroidNotificationSound('fenyvo_halo'),
+          enableVibration: true,
+        ),
+      );
+      await androidPlugin?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          'fenyvo_enigma_messages_v2',
+          'FENYVO ENIGMA',
+          importance: Importance.high,
+          playSound: true,
+          sound: RawResourceAndroidNotificationSound('fenyvo_enigma_phantom'),
+          enableVibration: true,
+        ),
+      );
+      await androidPlugin?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          'fenyvo_enigma_invites_v2',
+          'FENYVO ENIGMA',
+          importance: Importance.high,
+          playSound: true,
+          sound: RawResourceAndroidNotificationSound('fenyvo_enigma_arrival'),
+          enableVibration: true,
+        ),
+      );
       await androidPlugin?.requestNotificationsPermission();
     }
 
@@ -106,7 +138,11 @@ class NotificationService {
       return;
     }
 
-    print('👆 Нажатие на уведомление: $payload');
+    if (BackgroundPushTapRoute.isLocalRoute(payload)) {
+      print('Protected notification selected');
+    } else {
+      print('👆 Нажатие на уведомление: $payload');
+    }
 
     _notificationTapController.add(payload);
     unawaited(AppVisibility.showWindow());
@@ -209,7 +245,155 @@ class NotificationService {
   // УВЕДОМЛЕНИЕ О НОВОМ СООБЩЕНИИ
   // ========================================
 
+  /// Anonymous ENIGMA notification: no sender, avatar or invite token.
+  String _enigmaNotificationText(String kind) {
+    final language = AppLanguageService.instance.code.value;
+    const translations = <String, Map<String, String>>{
+      'ru': {
+        'invite': 'Новое анонимное приглашение',
+        'approval': 'Приглашение принято. Подтвердите вход',
+        'ready': 'Ваш защищённый чат готов',
+        'message': 'Новое защищённое сообщение',
+      },
+      'uk': {
+        'invite': 'Нове анонімне запрошення',
+        'approval': 'Запрошення прийнято. Підтвердьте вхід',
+        'ready': 'Ваш захищений чат готовий',
+        'message': 'Нове захищене повідомлення',
+      },
+      'en': {
+        'invite': 'New anonymous invitation',
+        'approval': 'Invitation accepted. Confirm connection',
+        'ready': 'Your secure chat is ready',
+        'message': 'New secure message',
+      },
+    };
+    return translations[language]?[kind] ??
+        translations['en']?[kind] ??
+        'FENYVO ENIGMA';
+  }
+
+  Future<void> showEnigmaInviteNotification({
+    bool silent = false,
+    String kind = 'invite',
+  }) async {
+    await initialize();
+    if (kind != 'invite' && kind != 'approval' && kind != 'ready') {
+      return;
+    }
+    final payload = 'enigma:$kind';
+    final body = _enigmaNotificationText(kind);
+    if (Platform.isWindows) {
+      await _notifications.show(
+        id: 873534,
+        title: 'FENYVO ENIGMA',
+        body: body,
+        notificationDetails: NotificationDetails(
+          windows: WindowsNotificationDetails(
+            duration: WindowsNotificationDuration.short,
+            audio: silent
+                ? WindowsNotificationAudio.silent()
+                : WindowsNotificationAudio.preset(
+                    sound: WindowsNotificationSound.defaultSound,
+                  ),
+          ),
+        ),
+        payload: payload,
+      );
+      return;
+    }
+    if (!Platform.isAndroid) return;
+    final android = silent
+        ? const AndroidNotificationDetails(
+            'fenyvo_enigma_invites_silent_v1',
+            'FENYVO ENIGMA',
+            channelDescription: 'Анонимные приглашения ENIGMA',
+            importance: Importance.high,
+            priority: Priority.high,
+            playSound: false,
+
+            enableVibration: false,
+            visibility: NotificationVisibility.private,
+          )
+        : const AndroidNotificationDetails(
+            'fenyvo_enigma_invites_v2',
+            'FENYVO ENIGMA',
+            channelDescription: 'Анонимные приглашения ENIGMA',
+            importance: Importance.high,
+            priority: Priority.high,
+            playSound: true,
+            sound: RawResourceAndroidNotificationSound('fenyvo_enigma_arrival'),
+            enableVibration: true,
+            visibility: NotificationVisibility.private,
+          );
+    await _notifications.show(
+      id: 873534,
+      title: 'FENYVO ENIGMA',
+      body: body,
+      notificationDetails: NotificationDetails(android: android),
+      payload: payload,
+    );
+  }
+
+  /// Never put message contents, peer identifiers or session IDs in a push.
+  Future<void> showEnigmaMessageNotification({bool silent = false}) async {
+    if (Platform.isAndroid && !AppVisibility.instance.foreground) return;
+    if (Platform.isWindows) {
+      await initialize();
+      await _notifications.show(
+        id: 873535,
+        title: 'FENYVO ENIGMA',
+        body: _enigmaNotificationText('message'),
+        notificationDetails: NotificationDetails(
+          windows: WindowsNotificationDetails(
+            duration: WindowsNotificationDuration.short,
+            audio: silent
+                ? WindowsNotificationAudio.silent()
+                : WindowsNotificationAudio.preset(
+                    sound: WindowsNotificationSound.defaultSound,
+                  ),
+          ),
+        ),
+        payload: 'enigma:message',
+      );
+      return;
+    }
+    if (!Platform.isAndroid) return;
+    await initialize();
+    final android = silent
+        ? const AndroidNotificationDetails(
+            'fenyvo_enigma_messages_silent_v1',
+            'FENYVO ENIGMA',
+            channelDescription: 'Защищённые сообщения ENIGMA',
+            importance: Importance.high,
+            priority: Priority.high,
+            playSound: false,
+
+            enableVibration: false,
+            visibility: NotificationVisibility.private,
+          )
+        : const AndroidNotificationDetails(
+            'fenyvo_enigma_messages_v2',
+            'FENYVO ENIGMA',
+            channelDescription: 'Защищённые сообщения ENIGMA',
+            importance: Importance.high,
+            priority: Priority.high,
+            playSound: true,
+            sound: RawResourceAndroidNotificationSound('fenyvo_enigma_phantom'),
+            enableVibration: true,
+            visibility: NotificationVisibility.private,
+          );
+    await _notifications.show(
+      id: 873535,
+      title: 'FENYVO ENIGMA',
+      body: _enigmaNotificationText('message'),
+      notificationDetails: NotificationDetails(android: android),
+      payload: 'enigma:message',
+    );
+  }
+
   Future<void> showMessageNotification({
+    bool silent = false,
     required String from,
     required String message,
     String? messageType,
@@ -224,21 +408,34 @@ class NotificationService {
       return;
     }
 
-    const androidDetails = AndroidNotificationDetails(
-      'spartan_messages',
-      'Сообщения',
-      channelDescription: 'Уведомления о новых сообщениях',
-      importance: Importance.max,
-      priority: Priority.high,
-      playSound: true,
-      enableVibration: true,
-      category: AndroidNotificationCategory.message,
-    );
+    final androidDetails = silent
+        ? const AndroidNotificationDetails(
+            'fenyvo_private_messages_silent_v1',
+            'Сообщения',
+            channelDescription: 'Уведомления о новых сообщениях',
+            importance: Importance.max,
+            priority: Priority.high,
+            playSound: false,
+
+            enableVibration: false,
+            category: AndroidNotificationCategory.message,
+          )
+        : const AndroidNotificationDetails(
+            'spartan_messages_v2',
+            'Сообщения',
+            channelDescription: 'Уведомления о новых сообщениях',
+            importance: Importance.max,
+            priority: Priority.high,
+            playSound: true,
+            sound: RawResourceAndroidNotificationSound('fenyvo_halo'),
+            enableVibration: true,
+            category: AndroidNotificationCategory.message,
+          );
 
     final windowsDetails = WindowsNotificationDetails(
-      audio: WindowsNotificationAudio.preset(
-        sound: WindowsNotificationSound.im,
-      ),
+      audio: silent
+          ? WindowsNotificationAudio.silent()
+          : WindowsNotificationAudio.preset(sound: WindowsNotificationSound.im),
     );
 
     final details = NotificationDetails(
@@ -261,6 +458,7 @@ class NotificationService {
   }
 
   Future<void> showGroupMessageNotification({
+    bool silent = false,
     required String groupId,
     required String from,
     required String message,
@@ -274,21 +472,32 @@ class NotificationService {
       return;
     }
 
-    const androidDetails = AndroidNotificationDetails(
-      'spartan_group_messages',
-      'Группы',
-      channelDescription: 'Уведомления о новых сообщениях в группах',
-      importance: Importance.max,
-      priority: Priority.high,
-      playSound: true,
-      enableVibration: true,
-      category: AndroidNotificationCategory.message,
-    );
+    final androidDetails = silent
+        ? const AndroidNotificationDetails(
+            'fenyvo_group_messages_silent_v1',
+            'Группы',
+            channelDescription: 'Уведомления о новых сообщениях в группах',
+            importance: Importance.max,
+            priority: Priority.high,
+            playSound: false,
+            enableVibration: false,
+            category: AndroidNotificationCategory.message,
+          )
+        : const AndroidNotificationDetails(
+            'spartan_group_messages',
+            'Группы',
+            channelDescription: 'Уведомления о новых сообщениях в группах',
+            importance: Importance.max,
+            priority: Priority.high,
+            playSound: true,
+            enableVibration: true,
+            category: AndroidNotificationCategory.message,
+          );
 
     final windowsDetails = WindowsNotificationDetails(
-      audio: WindowsNotificationAudio.preset(
-        sound: WindowsNotificationSound.im,
-      ),
+      audio: silent
+          ? WindowsNotificationAudio.silent()
+          : WindowsNotificationAudio.preset(sound: WindowsNotificationSound.im),
     );
 
     final details = NotificationDetails(
@@ -337,23 +546,36 @@ class NotificationService {
   // УВЕДОМЛЕНИЕ О СЕРДЕЧКЕ
   // ========================================
 
-  Future<void> showReactionNotification({required String from}) async {
+  Future<void> showReactionNotification({
+    required String from,
+    bool silent = false,
+  }) async {
     await initialize();
 
-    const androidDetails = AndroidNotificationDetails(
-      'spartan_reactions',
-      'Реакции',
-      channelDescription: 'Уведомления о реакциях на сообщения',
-      importance: Importance.high,
-      priority: Priority.high,
-      playSound: true,
-      enableVibration: true,
-    );
+    final androidDetails = silent
+        ? const AndroidNotificationDetails(
+            'fenyvo_reactions_silent_v1',
+            'Реакции',
+            channelDescription: 'Уведомления о реакциях на сообщения',
+            importance: Importance.high,
+            priority: Priority.high,
+            playSound: false,
+            enableVibration: false,
+          )
+        : const AndroidNotificationDetails(
+            'spartan_reactions',
+            'Реакции',
+            channelDescription: 'Уведомления о реакциях на сообщения',
+            importance: Importance.high,
+            priority: Priority.high,
+            playSound: true,
+            enableVibration: true,
+          );
 
     final windowsDetails = WindowsNotificationDetails(
-      audio: WindowsNotificationAudio.preset(
-        sound: WindowsNotificationSound.im,
-      ),
+      audio: silent
+          ? WindowsNotificationAudio.silent()
+          : WindowsNotificationAudio.preset(sound: WindowsNotificationSound.im),
     );
 
     final details = NotificationDetails(

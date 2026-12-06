@@ -1,11 +1,10 @@
 import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  final socket =
-      File('lib/services/socket_service.dart').readAsStringSync();
-  final chat =
-      File('lib/screens/chat_screen.dart').readAsStringSync();
+  final socket = File('lib/services/socket_service.dart').readAsStringSync();
+  final chat = File('lib/screens/chat_screen.dart').readAsStringSync();
 
   test('receiver persists Signal edit without an open chat', () {
     final start = socket.indexOf("if (decrypted['kind'] == 'private_edit_v1')");
@@ -17,9 +16,7 @@ void main() {
     final persist = route.indexOf(
       'saved = await StorageService.mutateMessagesDurably(',
     );
-    final notify = route.indexOf(
-      "'type': 'private_e2ee_edit'",
-    );
+    final notify = route.indexOf("'type': 'private_e2ee_edit'");
 
     expect(persist, greaterThanOrEqualTo(0));
     expect(notify, greaterThan(persist));
@@ -38,7 +35,10 @@ void main() {
 
     expect(route, contains('StorageService.getMessagesVisibleForOwner('));
     expect(route, contains('_loadMessages();'));
-    expect(route, contains("if (!saved || !mounted ||"));
+    expect(
+      route,
+      matches(RegExp(r'if\s*\(\s*!saved\s*\|\|\s*!mounted\s*\|\|')),
+    );
   });
 
   test('protected edit still uses encryption only', () {

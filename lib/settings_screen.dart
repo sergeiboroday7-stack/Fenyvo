@@ -1,3 +1,6 @@
+import 'widgets/fenyvo_sound_settings.dart';
+import 'widgets/fenyvo_profile_avatar.dart';
+import 'widgets/fenyvo_platform_card.dart';
 import 'widgets/device_transfer_settings_tile.dart';
 import 'screens/recovery_setup_screen.dart';
 import 'screens/presence_privacy_screen.dart';
@@ -463,7 +466,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _showAvatarActions() async {
     final language = AppLanguageService.instance;
     final hasAvatar = _avatarPath?.isNotEmpty == true;
-    final action = await showModalBottomSheet<String>(
+    final action = await showFenyvoPlatformCard<String>(
       context: context,
       showDragHandle: true,
       builder: (context) => SafeArea(
@@ -475,6 +478,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
               title: Text(language.text('changeAvatar')),
               onTap: () => Navigator.pop(context, 'change'),
             ),
+            if (hasAvatar)
+              ListTile(
+                leading: const Icon(Icons.zoom_in_rounded),
+                title: Text(widget.username),
+                onTap: () => Navigator.pop(context, 'preview'),
+              ),
             if (hasAvatar)
               ListTile(
                 leading: const Icon(Icons.delete_outline, color: Colors.red),
@@ -493,6 +502,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       ),
     );
+    if (action == 'preview') await _showOwnAvatarPreview();
     if (action == 'change') await _pickAvatar();
     if (action == 'delete') await _deleteAvatar();
   }
@@ -775,6 +785,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // АВАТАР В НАСТРОЙКАХ
   // ========================================
 
+  Future<void> _showOwnAvatarPreview() async {
+    final raw = _avatarPath;
+    if (raw == null || raw.isEmpty) return;
+
+    ImageProvider? image;
+
+    try {
+      final file = File(raw);
+      if (file.existsSync()) {
+        image = FileImage(file);
+      } else {
+        final encoded = raw.contains(',') ? raw.split(',').last : raw;
+        final bytes = base64Decode(encoded);
+        if (bytes.isNotEmpty) {
+          image = MemoryImage(bytes);
+        }
+      }
+    } catch (_) {
+      return;
+    }
+
+    if (!mounted || image == null) return;
+    await showFenyvoProfileAvatar(context, image);
+  }
+
   Widget _buildAvatar() {
     if (_avatarPath != null && _avatarPath!.isNotEmpty) {
       ImageProvider? avatarImage;
@@ -797,7 +832,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return CircleAvatar(
           radius: 36,
           backgroundColor: FenyvoPalette.blue,
-          backgroundImage: avatarImage,
+          backgroundImage: ResizeImage(
+            avatarImage,
+            width: 128,
+            allowUpscaling: false,
+          ),
         );
       }
     }
@@ -1083,7 +1122,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
               phone: _profilePhone,
               birthDate: _profileBirthDate,
               uploadingAvatar: _isUploadingAvatar,
-              onAvatarTap: _showAvatarActions,
+              onAvatarTap: () {
+                if (_avatarPath?.isNotEmpty == true) {
+                  _showOwnAvatarPreview();
+                } else {
+                  _showAvatarActions();
+                }
+              },
+              onAvatarEdit: _showAvatarActions,
               onEditProfile: _editProfile,
               onOpenContact: _openMyContact,
               onOpenAppearance: () {
@@ -1120,6 +1166,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 onTap: _openSupportScreen,
               ),
             ]),
+
+            _buildSection('FENYVO SOUND', [const FenyvoSoundSettings()]),
 
             _buildSection(t('languageSection'), [
               _buildSectionTile(
@@ -1429,7 +1477,8 @@ class _SupportPaymentCardState extends State<_SupportPaymentCard> {
 
   Future<void> _showQr(BuildContext context, _CryptoNetwork network) async {
     String t(String key) => widget.language.text(key);
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
+      scrollable: false,
       context: context,
       isScrollControlled: true,
       showDragHandle: true,

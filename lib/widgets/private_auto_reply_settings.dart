@@ -92,7 +92,9 @@ extension _PrivateAutoReplySettings on _ChatScreenState {
       );
     }
 
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
+      scrollable: false,
+      maxWidth: 620,
       context: context,
       isScrollControlled: true,
       useSafeArea: true,

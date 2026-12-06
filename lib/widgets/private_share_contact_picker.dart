@@ -28,7 +28,8 @@ extension _PrivateShareContactPicker on _ChatScreenState {
       return;
     }
 
-    final selected = await showModalBottomSheet<String>(
+    final selected = await showFenyvoPlatformCard<String>(
+      scrollable: false,
       context: context,
       backgroundColor: FenyvoPalette.surface,
       showDragHandle: true,

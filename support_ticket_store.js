@@ -7,8 +7,7 @@ const crypto = require('node:crypto');
 const DIR = '/var/lib/fenyvo/support-tickets';
 
 function ticketPath(user, requestId) {
-  const key = crypto
-    .createHash('sha256')
+  const key = crypto.createHash('sha256')
     .update(JSON.stringify([user, requestId]))
     .digest('hex');
   return path.join(DIR, `${key}.json`);
@@ -31,13 +30,13 @@ function createTicket(user, requestId) {
     user,
     ticketId: `FEN-${Date.now()}-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
     status: 'pending',
-    createdAt: new Date().toISOString(),
+    createdAt: new Date().toISOString()
   };
 
   try {
     fs.writeFileSync(file, JSON.stringify(record), {
       flag: 'wx',
-      mode: 0o600,
+      mode: 0o600
     });
     return { created: true, record };
   } catch (error) {
@@ -57,7 +56,7 @@ function updateTicket(user, requestId, status, fields = {}) {
     pending: ['sending'],
     sending: ['accepted', 'unknown'],
     accepted: [],
-    unknown: [],
+    unknown: []
   };
 
   if (!allowed[record.status]?.includes(status)) {
@@ -68,21 +67,22 @@ function updateTicket(user, requestId, status, fields = {}) {
     ...record,
     ...fields,
     status,
-    updatedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString()
   };
 
   const temp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   fs.writeFileSync(temp, JSON.stringify(updated), {
     flag: 'wx',
-    mode: 0o600,
+    mode: 0o600
   });
   fs.renameSync(temp, file);
   return updated;
 }
 
+
 function claimTicket(user, requestId) {
   const file = ticketPath(user, requestId);
-  const lock = `${file}.lock`;
+  const lock = file + '.lock';
 
   const fd = fs.openSync(lock, 'wx', 0o600);
   try {

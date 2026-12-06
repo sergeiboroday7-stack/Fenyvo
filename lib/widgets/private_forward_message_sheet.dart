@@ -59,7 +59,9 @@ extension _PrivateForwardMessageSheet on _ChatScreenState {
       return;
     }
 
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
+      scrollable: false,
+      maxWidth: 620,
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,

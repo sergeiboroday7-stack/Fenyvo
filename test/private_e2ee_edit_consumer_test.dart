@@ -5,15 +5,10 @@ import 'package:fenyvo/services/crypto/private_e2ee_edit_protocol.dart';
 
 void main() {
   test('private Signal edit has a dedicated durable consumer', () {
-    final source =
-        File('lib/screens/chat_screen.dart').readAsStringSync();
+    final source = File('lib/screens/chat_screen.dart').readAsStringSync();
 
-    final secure = source.indexOf(
-      "if (type == 'private_e2ee_edit') {",
-    );
-    final legacy = source.indexOf(
-      "if (type == 'message_edited') {",
-    );
+    final secure = source.indexOf("if (type == 'private_e2ee_edit') {");
+    final legacy = source.indexOf("if (type == 'message_edited') {");
 
     expect(secure, greaterThanOrEqualTo(0));
     expect(legacy, greaterThan(secure));
@@ -24,7 +19,7 @@ void main() {
     expect(section, contains('mutateMessagesDurably('));
     expect(section, contains('lastEditEventId'));
     expect(section, contains('authenticatedFrom'));
-    expect(section, contains('if (!saved || !mounted'));
+    expect(section, matches(RegExp(r'if\s*\(\s*!saved\s*\|\|\s*!mounted\b')));
     expect(section, isNot(contains("SocketService.instance.editMessage(")));
   });
 

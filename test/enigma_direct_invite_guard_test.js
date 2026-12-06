@@ -1,0 +1,12 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {validateDirectInvite} = require('../server_enigma_direct_invite');
+const token = 'a'.repeat(64);
+const users = {alice: {}, bob: {}};
+const contacts = {[token]: {owner: 'alice', approvalVersion: 1, expiresAt: '2099-01-01T00:00:00Z', revoked: false}};
+const check = (changes = {}) => validateDirectInvite({sender: 'alice', recipient: 'bob', token, users, contacts, ...changes});
+test('valid recipient without sender disclosure', () => {const result = check(); assert.equal(result.ok, true); assert.equal(result.recipient, 'bob'); assert.equal(JSON.stringify(result).includes('alice'), false);});
+test('self invitation and unknown recipient rejected', () => {assert.equal(check({recipient: 'alice'}).ok, false); assert.equal(check({recipient: 'missing'}).ok, false);});
+test('wrong owner and expired or revoked links rejected', () => {assert.equal(check({sender: 'bob'}).ok, false); assert.equal(check({now: Date.parse('2100-01-01T00:00:00Z')}).ok, false); assert.equal(check({contacts: {[token]: {...contacts[token], revoked: true}}}).ok, false);});
+test('recipient binding cannot be changed', () => {assert.equal(check({contacts: {[token]: {...contacts[token], invitedRecipient: 'alice'}}}).ok, false); assert.equal(check({contacts: {[token]: {...contacts[token], invitedRecipient: 'bob'}}}).ok, true);});

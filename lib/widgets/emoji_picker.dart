@@ -1,3 +1,5 @@
+import 'fenyvo_platform_card.dart';
+
 import 'package:flutter/material.dart';
 
 import '../theme/fenyvo_theme.dart';
@@ -22,7 +24,8 @@ Future<void> showComposerEmojiPicker(
   BuildContext context, {
   required TextEditingController controller,
   required VoidCallback onChanged,
-}) => showModalBottomSheet<void>(
+}) => showFenyvoPlatformCard<void>(
+  scrollable: false,
   context: context,
   showDragHandle: true,
   useSafeArea: true,

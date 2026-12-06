@@ -70,7 +70,9 @@ extension _PrivateTranslationSheet on _ChatScreenState {
     var isLoading = false;
     String? errorText;
 
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
+      scrollable: false,
+      maxWidth: 620,
       context: context,
       useRootNavigator: true,
       backgroundColor: Colors.transparent,

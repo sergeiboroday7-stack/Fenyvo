@@ -101,7 +101,9 @@ extension _PrivateChatGptSheet on _ChatScreenState {
       'shorter': _privateChatGptUiText('shorter'),
     };
 
-    await showModalBottomSheet<void>(
+    await showFenyvoPlatformCard<void>(
+      scrollable: false,
+      maxWidth: 620,
       context: context,
       useRootNavigator: true,
       backgroundColor: Colors.transparent,

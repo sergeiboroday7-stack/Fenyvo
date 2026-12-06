@@ -1,0 +1,10 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {validateDirectInvite} = require('../server_enigma_direct_invite');
+const token = 'a'.repeat(64);
+const users = {Alla1:{},bob:{}};
+const contacts = {[token]:{owner:'bob',approvalVersion:1,expiresAt:'2099-01-01T00:00:00Z',revoked:false}};
+test('canonical nickname is resolved without case sensitivity',()=>{const r=validateDirectInvite({sender:'bob',recipient:'alla1',token,users,contacts});assert.equal(r.ok,true);assert.equal(r.recipient,'Alla1');});
+test('ambiguous account names fail closed',()=>{const r=validateDirectInvite({sender:'bob',recipient:'alla1',token,users:{Alla1:{},alla1:{}},contacts});assert.equal(r.ok,false);});
+test('recipient binding uses canonical nickname',()=>{const c={[token]:{...contacts[token],invitedRecipient:'Alla1'}};const r=validateDirectInvite({sender:'bob',recipient:'alla1',token,users,contacts:c});assert.equal(r.ok,true);});

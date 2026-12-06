@@ -1,3 +1,16 @@
+import 'background_push_account_binding.dart';
+import 'background_push_receipt_store.dart';
+import 'fenyvo_sound_service.dart';
+
+import 'dart:ui' as push_ui;
+
+import 'package:fenyvo/services/app_language_service.dart' as push_lang;
+
+import 'temporary_recovery_store.dart';
+import 'enigma_session_lifetime.dart';
+
+import 'package:synchronized/synchronized.dart' as enigma_sync;
+
 import 'device_transfer_hint_dispatcher.dart';
 import 'device_transfer_ack.dart';
 import 'crypto/contact_continuity_router.dart';
@@ -29,10 +42,20 @@ import 'media_transfer_service.dart';
 import 'notification_service.dart';
 import 'storage_service.dart';
 import 'app_visibility.dart';
+import 'chat_mute_policy.dart';
+import 'chat_mute_store.dart';
 import 'system_call_service.dart';
 import 'turn_credential_service.dart';
 import 'e2ee_settings_service.dart';
 import 'crypto/signal_e2ee_service.dart';
+import 'crypto/temporary_signal_e2ee_service.dart' as temp_e2ee;
+import 'temporary_e2ee_scope_guard.dart';
+import 'temporary_delivery_protocol.dart';
+import 'temporary_chat_history_store.dart';
+import 'temporary_delivery_receiver.dart';
+import 'temporary_receive_transaction.dart';
+
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 enum FenyvoConnectionPhase {
   disconnected,
@@ -40,6 +63,13 @@ enum FenyvoConnectionPhase {
   authenticating,
   connected,
 }
+
+typedef _TemporaryScope = ({
+  int generation,
+  WebSocketChannel channel,
+  String owner,
+  String accountId,
+});
 
 class SocketService {
   // null means the server did not provide recovery status.
@@ -50,6 +80,10 @@ class SocketService {
 
   SocketService._internal() {
     AppVisibility.instance.changes.addListener(_syncPresence);
+    push_lang.AppLanguageService.instance.code.addListener(
+      _refreshPushLanguage,
+    );
+    AppVisibility.instance.changes.addListener(_refreshPushLanguageOnResume);
   }
 
   void _syncPresence() {
@@ -60,6 +94,13 @@ class SocketService {
     final active = AppVisibility.instance.foreground;
     print('[PRESENCE_SEND] foreground=$active');
     _send('presence_update', <String, dynamic>{'foreground': active});
+    if (active) requestPendingEnigmaInvites();
+  }
+
+  // A push is only a wake-up hint; the authenticated server owns the list.
+  bool requestPendingEnigmaInvites() {
+    if (!isAuthenticated || currentAccountId == null) return false;
+    return _send('enigma_direct_invite_pending_get', const {});
   }
 
   WebSocketChannel? _channel;
@@ -204,6 +245,804 @@ class SocketService {
   // Limits repeated recovery attempts without changing Signal identities.
   final Map<String, DateTime> _e2eeRecoveryAttempts = <String, DateTime>{};
   Completer<bool>? _e2eePublishRequest;
+
+  // Temporary contact state is connection-local. No Signal keys are deleted.
+  final Map<String, String> _temporaryRoles = <String, String>{};
+  // Receive transport is wired but admission remains closed until the staged
+  // sender, key exchange, history UI and recovery are wired as well.
+  static const bool _temporaryQueueClientReady =
+      bool.fromEnvironment('FENYVO_ENIGMA_QUEUE_TEST') &&
+      String.fromEnvironment('FENYVO_SERVER_URL') == 'wss://fenyvo.com/ws';
+  final Map<String, TemporaryDeliveryReceiver> _temporaryQueueReceivers = {};
+  _TemporaryScope? _enigmaV2VerifiedScope;
+  static const bool _enigmaV2ClientReady = bool.fromEnvironment(
+    'FENYVO_ENIGMA_V2_TEST',
+  );
+  final Map<String, Future<void> Function(String, Map<String, dynamic>)>
+  _enigmaV2Routes = {};
+
+  Future<void> Function(String, Map<String, dynamic>) enigmaV2IncomingRoute({
+    required String accountId,
+    required String sessionId,
+    required String role,
+    required DateTime? expiresAt,
+    required bool unlimited,
+    required TemporaryReceiveTransaction transaction,
+    required bool Function() current,
+    required void Function(Map<String, dynamic>) onMessage,
+  }) {
+    if (unlimited != (expiresAt == null))
+      throw const FormatException('Invalid V2 lifetime');
+    final identity = temp_e2ee.TemporarySignalE2eeService.identityForSession(
+      sessionId,
+      role,
+    );
+    final expected =
+        temp_e2ee.TemporarySignalE2eeService.storageIdentityForLocalIdentity(
+          accountId,
+          identity,
+        );
+    if (transaction.scope != expected)
+      throw const FormatException('Wrong V2 scope');
+    final service = temp_e2ee.TemporarySignalE2eeService(accountId: accountId);
+    final history = TemporaryChatHistoryStore();
+    final lock = enigma_sync.Lock();
+    int? awaiting;
+    bool active() =>
+        current() &&
+        (unlimited ||
+            (expiresAt != null && expiresAt.isAfter(DateTime.now().toUtc())));
+    void pull() {
+      if (active()) _send('enigma_v2_pull', {'sessionId': sessionId});
+    }
+
+    Future<void> persistAndConfirm(Map<String, dynamic> payload) async {
+      if (!active()) return;
+      final sequence = payload['sequence'];
+      if (payload['sessionId'] != sessionId ||
+          !TemporaryDeliveryProtocol.validV2Sequence(sequence))
+        throw const FormatException('Invalid V2 payload');
+      await history.persistDelivery(
+        compactHd: true,
+        accountId: accountId,
+        sessionId: sessionId,
+        role: role,
+        expiresAt: expiresAt,
+        unlimited: unlimited,
+        payload: payload,
+        isCurrent: active,
+      );
+      if (!active()) return;
+      awaiting = sequence as int;
+      // Publish verified metadata only after staged E2EE
+      // processing and durable incoming history persistence.
+      onMessage(<String, dynamic>{
+        ...payload,
+        'role': role,
+        'e2ee': true,
+        'e2eeVersion': 2,
+        'e2eeProtocol': 'signal',
+      });
+      if (active())
+        _send('enigma_v2_receiver_confirm', {
+          'sessionId': sessionId,
+          'sequence': sequence,
+        });
+    }
+
+    Future<void> resume() async {
+      if (!active()) return;
+      final pending = await transaction.pendingIncoming();
+      if (!active()) return;
+      if (pending.isEmpty) {
+        awaiting = null;
+        pull();
+        return;
+      }
+      final ids = pending.keys.toList()..sort();
+      final id = ids.first;
+      if (!RegExp(r'^v2seq_[0-9]{16}$').hasMatch(id))
+        throw const FormatException('Unexpected V2 receipt');
+      final saved = jsonDecode(pending[id]!);
+      if (saved is! Map || saved['payload'] is! Map)
+        throw const FormatException('Invalid V2 receipt');
+      final payload = Map<String, dynamic>.from(saved['payload'] as Map);
+      final sequence = int.parse(id.substring(6));
+      if (payload['sequence'] != sequence)
+        throw const FormatException('V2 receipt sequence mismatch');
+      await persistAndConfirm(payload);
+    }
+
+    return (type, data) => lock.synchronized(() async {
+      if (!active() || data['sessionId'] != sessionId) return;
+      if (type == 'enigma_v2_available') {
+        await resume();
+        return;
+      }
+      if (type == 'enigma_v2_message') {
+        if (!TemporaryDeliveryProtocol.validV2Envelope(
+          data,
+          sessionId: sessionId,
+          role: role,
+        ))
+          return;
+        final sequence = data['sequence'] as int;
+        if (awaiting != null && awaiting != sequence) return;
+        final payload = await service.receiveStaged(
+          sessionId: sessionId,
+          role: role,
+          messageId: data['messageId'] as String,
+          envelope: data,
+          transaction: transaction,
+          sequence: sequence,
+        );
+        if (active()) await persistAndConfirm(payload);
+        return;
+      }
+      if (type == 'enigma_v2_confirmed') {
+        final sequence = awaiting;
+        if (sequence == null ||
+            !TemporaryDeliveryProtocol.confirmedV2(
+              data,
+              sessionId: sessionId,
+              sequence: sequence,
+              side: 'receiver',
+            ))
+          return;
+        if (!await transaction.retireDeliveryV2(
+          sequence: sequence,
+          outgoing: false,
+        ))
+          return;
+        if (!active()) return;
+        awaiting = null;
+        await resume();
+      }
+    });
+  }
+
+  ({
+    Future<bool> Function(String, String, String) send,
+    Future<void> Function(String, Map<String, dynamic>) route,
+    Future<void> Function() resume,
+  })
+  enigmaV2OutgoingRoute({
+    required String accountId,
+    required String sessionId,
+    required String role,
+    required DateTime? expiresAt,
+    required bool unlimited,
+    required TemporaryReceiveTransaction transaction,
+    required bool Function() current,
+  }) {
+    if (unlimited != (expiresAt == null))
+      throw const FormatException('Invalid V2 lifetime');
+    final identity = temp_e2ee.TemporarySignalE2eeService.identityForSession(
+      sessionId,
+      role,
+    );
+    final expected =
+        temp_e2ee.TemporarySignalE2eeService.storageIdentityForLocalIdentity(
+          accountId,
+          identity,
+        );
+    if (transaction.scope != expected)
+      throw const FormatException('Wrong V2 scope');
+    final service = temp_e2ee.TemporarySignalE2eeService(accountId: accountId);
+    final history = TemporaryChatHistoryStore();
+    final lock = enigma_sync.Lock();
+    bool active() =>
+        current() &&
+        (unlimited ||
+            (expiresAt != null && expiresAt.isAfter(DateTime.now().toUtc())));
+    Future<Map<String, dynamic>?> pending() async {
+      final rows = await transaction.pendingOutgoingReceipts();
+      if (rows.isEmpty) return null;
+      final values = rows.values.toList();
+      final decoded = <Map<String, dynamic>>[];
+      for (final raw in values) {
+        final saved = jsonDecode(raw);
+        if (saved is! Map ||
+            saved['payload'] is! Map ||
+            saved['envelope'] is! Map)
+          throw const FormatException('Invalid V2 outgoing receipt');
+        final payload = Map<String, dynamic>.from(saved['payload'] as Map);
+        final envelope = Map<String, dynamic>.from(saved['envelope'] as Map);
+        if (!TemporaryDeliveryProtocol.validV2Sequence(payload['sequence']) ||
+            payload['sessionId'] != sessionId ||
+            envelope['sessionId'] != sessionId ||
+            envelope['sequence'] != payload['sequence'] ||
+            envelope['messageId'] != payload['messageId'] ||
+            envelope['time'] != payload['time'])
+          throw const FormatException('V2 outgoing receipt conflict');
+        decoded.add({'payload': payload, 'envelope': envelope});
+      }
+      decoded.sort(
+        (a, b) => ((a['payload'] as Map)['sequence'] as int).compareTo(
+          (b['payload'] as Map)['sequence'] as int,
+        ),
+      );
+      return decoded.first;
+    }
+
+    Future<void> resumeUnlocked() async {
+      if (!active()) return;
+      final saved = await pending();
+      if (saved == null || !active()) return;
+      final envelope = Map<String, dynamic>.from(saved['envelope'] as Map);
+      _send('enigma_v2_enqueue', {
+        'sessionId': sessionId,
+        'sequence': envelope['sequence'],
+        'messageId': envelope['messageId'],
+        'time': envelope['time'],
+        'cipherType': envelope['cipherType'],
+        'ciphertext': envelope['ciphertext'],
+      });
+    }
+
+    Future<bool> send(String messageId, String time, String text) =>
+        lock.synchronized(() async {
+          if (!active()) return false;
+          final existing = await pending();
+          if (!active()) return false;
+          if (existing != null) {
+            final payload = existing['payload'] as Map;
+            if (payload['messageId'] != messageId ||
+                payload['time'] != time ||
+                payload['text'] != text)
+              return false;
+            await resumeUnlocked();
+            return active();
+          }
+          final sequence =
+              (await transaction.deliveryWatermarkV2(outgoing: true)) + 1;
+          if (!active() || !TemporaryDeliveryProtocol.validV2Sequence(sequence))
+            return false;
+          await service.sendStaged(
+            sessionId: sessionId,
+            role: role,
+            messageId: messageId,
+            time: time,
+            text: text,
+            transaction: transaction,
+            sequence: sequence,
+          );
+          if (!active()) return false;
+          await resumeUnlocked();
+          return active();
+        });
+    Future<void> route(
+      String type,
+      Map<String, dynamic> data,
+    ) => lock.synchronized(() async {
+      if (!active() || data['sessionId'] != sessionId) return;
+      if (type != 'enigma_v2_status' && type != 'enigma_v2_confirmed') return;
+      final saved = await pending();
+      if (saved == null || !active()) return;
+      final payload = Map<String, dynamic>.from(saved['payload'] as Map);
+      final sequence = payload['sequence'] as int;
+      if (type == 'enigma_v2_status') {
+        if (!TemporaryDeliveryProtocol.acceptedV2Send(
+          data,
+          sessionId: sessionId,
+          sequence: sequence,
+        ))
+          return;
+        await history.persistDelivery(
+          compactHd: true,
+          accountId: accountId,
+          sessionId: sessionId,
+          role: role,
+          expiresAt: expiresAt,
+          unlimited: unlimited,
+          payload: payload,
+          outgoing: true,
+          isCurrent: active,
+        );
+        if (active())
+          _send('enigma_v2_sender_confirm', {
+            'sessionId': sessionId,
+            'sequence': sequence,
+          });
+        return;
+      }
+      if (!TemporaryDeliveryProtocol.confirmedV2(
+        data,
+        sessionId: sessionId,
+        sequence: sequence,
+        side: 'sender',
+      ))
+        return;
+      await history.persistDelivery(
+        compactHd: true,
+        accountId: accountId,
+        sessionId: sessionId,
+        role: role,
+        expiresAt: expiresAt,
+        unlimited: unlimited,
+        payload: payload,
+        outgoing: true,
+        isCurrent: active,
+      );
+      if (!active()) return;
+      await transaction.retireDeliveryV2(sequence: sequence, outgoing: true);
+      if (active()) await resumeUnlocked();
+    });
+    return (
+      send: send,
+      route: route,
+      resume: () => lock.synchronized(resumeUnlocked),
+    );
+  }
+
+  final Map<String, Future<bool> Function(String, String, String)>
+  _enigmaV2Senders = {};
+  final Map<
+    String,
+    ({
+      String role,
+      TemporaryReceiveTransaction transaction,
+      bool Function() current,
+    })
+  >
+  _enigmaV2Keys = {};
+  final Map<String, Future<void> Function()> _enigmaV2Resumers = {};
+
+  bool bindEnigmaV2Transport({
+    required String sessionId,
+    required String role,
+    required DateTime? expiresAt,
+    required bool unlimited,
+    required TemporaryReceiveTransaction transaction,
+    required bool Function() sessionCurrent,
+    required void Function(Map<String, dynamic>) onMessage,
+  }) {
+    final scope = _temporaryScope();
+    final verified = _enigmaV2VerifiedScope;
+    if (scope == null ||
+        verified == null ||
+        !_temporaryCurrent(scope) ||
+        !_temporaryCurrent(verified) ||
+        !sessionCurrent())
+      return false;
+    if (!RegExp(r'^[a-f0-9]{48}$').hasMatch(sessionId) ||
+        (role != 'owner' && role != 'guest'))
+      return false;
+    if (unlimited != (expiresAt == null) ||
+        (expiresAt != null && !expiresAt.isAfter(DateTime.now().toUtc())))
+      return false;
+    if (_temporaryRoles.containsKey(sessionId) ||
+        _temporaryQueueKeys.containsKey(sessionId) ||
+        _temporaryUncertainSessions.contains(sessionId) ||
+        _enigmaV2Routes.containsKey(sessionId))
+      return false;
+    late final Future<void> Function(String, Map<String, dynamic>) route;
+    bool current() =>
+        _temporaryCurrent(scope) &&
+        _temporaryCurrent(verified) &&
+        sessionCurrent() &&
+        identical(_enigmaV2Routes[sessionId], route) &&
+        (unlimited ||
+            (expiresAt != null && expiresAt.isAfter(DateTime.now().toUtc())));
+    final incoming = enigmaV2IncomingRoute(
+      accountId: scope.accountId,
+      sessionId: sessionId,
+      role: role,
+      expiresAt: expiresAt,
+      unlimited: unlimited,
+      transaction: transaction,
+      current: current,
+      onMessage: onMessage,
+    );
+    final outgoing = enigmaV2OutgoingRoute(
+      accountId: scope.accountId,
+      sessionId: sessionId,
+      role: role,
+      expiresAt: expiresAt,
+      unlimited: unlimited,
+      transaction: transaction,
+      current: current,
+    );
+    route = (type, data) async {
+      if (!current() || data['sessionId'] != sessionId) return;
+      if (type == 'enigma_v2_status' ||
+          (type == 'enigma_v2_confirmed' && data['side'] == 'sender')) {
+        await outgoing.route(type, data);
+      } else {
+        await incoming(type, data);
+      }
+    };
+    _enigmaV2Routes[sessionId] = route;
+    _enigmaV2Keys[sessionId] = (
+      role: role,
+      transaction: transaction,
+      current: current,
+    );
+    _enigmaV2Senders[sessionId] = outgoing.send;
+    if (expiresAt != null) {
+      _temporaryQueueExpiryTimers.remove(sessionId)?.cancel();
+      _temporaryQueueExpiryTimers[sessionId] = Timer(
+        expiresAt.difference(DateTime.now().toUtc()),
+        () {
+          if (!_temporaryCurrent(scope) ||
+              !identical(_enigmaV2Routes[sessionId], route))
+            return;
+          unawaited(_purgeEndedTemporaryQueue(sessionId, scope));
+        },
+      );
+    }
+    _enigmaV2Resumers[sessionId] = () async {
+      if (!current()) return;
+      await incoming('enigma_v2_available', {'sessionId': sessionId});
+      if (current()) await outgoing.resume();
+    };
+    return true;
+  }
+
+  Future<bool> sendBoundEnigmaV2(
+    String sessionId,
+    String messageId,
+    String time,
+    String text,
+  ) async {
+    final sender = _enigmaV2Senders[sessionId];
+    if (sender == null) return false;
+    return sender(messageId, time, text);
+  }
+
+  Future<void> resumeBoundEnigmaV2(String sessionId) async {
+    final resume = _enigmaV2Resumers[sessionId];
+    if (resume != null) await resume();
+  }
+
+  Future<void> _routeEnigmaV2(String type, Map<String, dynamic> data) async {
+    final scope = _temporaryScope();
+    final verified = _enigmaV2VerifiedScope;
+    final id = data['sessionId'];
+    if (scope == null ||
+        verified == null ||
+        !_temporaryCurrent(scope) ||
+        !_temporaryCurrent(verified) ||
+        id is! String ||
+        !RegExp(r'^[a-f0-9]{48}$').hasMatch(id))
+      return;
+    final route = _enigmaV2Routes[id];
+    if (route == null) return;
+    await route(type, Map<String, dynamic>.from(data));
+  }
+
+  final Set<String> _temporaryQueuePublished = {};
+  final Map<String, Timer> _temporaryQueueExpiryTimers = {};
+  final Map<
+    String,
+    ({
+      String role,
+      TemporaryReceiveTransaction transaction,
+      bool Function() current,
+      DateTime expiresAt,
+    })
+  >
+  _temporaryQueueKeys = {};
+
+  bool _temporaryKeyScopeCurrent(
+    String id,
+    String role,
+    _TemporaryScope scope,
+  ) {
+    if (!_temporaryCurrent(scope)) return false;
+    final v2 = _enigmaV2Keys[id];
+    if (v2 != null) return v2.role == role && v2.current();
+    final queued = _temporaryQueueKeys[id];
+    return queued == null
+        ? _temporaryRoles[id] == role
+        : queued.role == role && queued.current();
+  }
+
+  Future<bool> _startTemporaryQueueKeys(
+    String id,
+    String role,
+    TemporaryDeliveryReceiver receiver,
+    _TemporaryScope scope,
+  ) async {
+    try {
+      if (await _prepareTemporaryE2ee(id, role) &&
+          _temporaryKeyScopeCurrent(id, role, scope) &&
+          identical(_temporaryQueueReceivers[id], receiver)) {
+        _temporaryQueuePublished.add(id);
+        await receiver.resume();
+        await _resumeTemporaryOutgoing(id, role, scope);
+        return _temporaryKeyScopeCurrent(id, role, scope);
+      }
+    } catch (_) {
+      // No legacy fallback on a failed queued bootstrap.
+    }
+    return false;
+  }
+
+  Future<bool> _installTemporaryQueueReceiver(
+    Map<String, dynamic> data,
+    _TemporaryScope scope, {
+    bool recovering = false,
+  }) async {
+    if (!_temporaryCurrent(scope) ||
+        !TemporaryDeliveryProtocol.admitsQueuedSession(
+          data,
+          clientReady: _temporaryQueueClientReady,
+        ))
+      return false;
+    final id = data['sessionId'];
+    final role = data['role'];
+    final expiry = DateTime.tryParse(data['expiresAt']?.toString() ?? '');
+    if (id is! String ||
+        role is! String ||
+        expiry == null ||
+        !expiry.isAfter(DateTime.now()) ||
+        _temporaryRoles.containsKey(id) ||
+        _temporaryUncertainSessions.contains(id))
+      return false;
+    final identity = temp_e2ee.TemporarySignalE2eeService.identityForSession(
+      id,
+      role,
+    );
+    final storageIdentity =
+        temp_e2ee.TemporarySignalE2eeService.storageIdentityForLocalIdentity(
+          scope.accountId,
+          identity,
+        );
+    const storage = FlutterSecureStorage();
+    final transaction = TemporaryReceiveTransaction(
+      scope: storageIdentity,
+      read: (key) => storage.read(key: key),
+      write: (key, value) => storage.write(key: key, value: value),
+    );
+    if (recovering) {
+      final service = _temporaryService(id, role, scope);
+      if (!await service.hasExistingStagedRecoveryState(
+            sessionId: id,
+            role: role,
+            transaction: transaction,
+          ) ||
+          !_temporaryCurrent(scope) ||
+          !expiry.isAfter(DateTime.now()) ||
+          _temporaryRoles.containsKey(id) ||
+          _temporaryUncertainSessions.contains(id))
+        return false;
+    }
+    final existing = _temporaryQueueReceivers[id];
+    if (existing != null) return false;
+    late final TemporaryDeliveryReceiver receiver;
+    bool current() =>
+        _temporaryCurrent(scope) &&
+        identical(_temporaryQueueReceivers[id], receiver) &&
+        expiry.isAfter(DateTime.now());
+    receiver = TemporaryDeliveryReceiver.staged(
+      accountId: scope.accountId,
+      sessionId: id,
+      role: role,
+      expiresAt: expiry,
+      isCurrent: current,
+      transaction: transaction,
+      sendAck: (mid) async {
+        if (!current() ||
+            !_send('temporary_delivery_ack_v1', {
+              'sessionId': id,
+              'messageId': mid,
+            })) {
+          throw StateError('ENIGMA queue ACK unavailable');
+        }
+      },
+      pull: () async {
+        if (!current() ||
+            !_send('temporary_delivery_pull_v1', {'sessionId': id})) {
+          throw StateError('ENIGMA queue pull unavailable');
+        }
+      },
+    );
+    _temporaryQueueReceivers[id] = receiver;
+    _temporaryQueueKeys[id] = (
+      role: role,
+      transaction: transaction,
+      current: current,
+      expiresAt: expiry,
+    );
+    _temporaryQueueExpiryTimers.remove(id)?.cancel();
+    _temporaryQueueExpiryTimers[id] = Timer(
+      expiry.difference(DateTime.now()),
+      () {
+        if (!_temporaryCurrent(scope) ||
+            !identical(_temporaryQueueReceivers[id], receiver))
+          return;
+        unawaited(_purgeEndedTemporaryQueue(id, scope));
+      },
+    );
+    if (recovering) {
+      final ready = await _startTemporaryQueueKeys(id, role, receiver, scope);
+      if (!ready && identical(_temporaryQueueReceivers[id], receiver)) {
+        _temporaryQueueExpiryTimers.remove(id)?.cancel();
+        _temporaryQueueReceivers.remove(id);
+        _temporaryQueueKeys.remove(id);
+        _temporaryQueuePublished.remove(id);
+      }
+      return ready;
+    }
+    unawaited(
+      _startTemporaryQueueKeys(id, role, receiver, scope).then<void>((_) {}),
+    );
+    return true;
+  }
+
+  Future<void> _purgeEndedTemporaryQueue(
+    String id,
+    _TemporaryScope scope,
+  ) async {
+    _temporaryUncertainSessions.add(id);
+    final v2 = _enigmaV2Keys[id];
+    _enigmaV2Routes.remove(id);
+    _enigmaV2Senders.remove(id);
+    _enigmaV2Keys.remove(id);
+    _enigmaV2Resumers.remove(id);
+    _temporaryQueueExpiryTimers.remove(id)?.cancel();
+    final queued = _temporaryQueueKeys.remove(id);
+    _temporaryQueueReceivers.remove(id);
+    _temporaryQueuePublished.remove(id);
+    if (queued == null && v2 == null) return;
+    final transaction = queued?.transaction ?? v2!.transaction;
+    final role = queued?.role ?? v2!.role;
+    const storage = FlutterSecureStorage();
+    try {
+      await transaction.revoke((key) => storage.delete(key: key));
+    } catch (_) {
+      // Still attempt history deletion if key deletion fails.
+    }
+    try {
+      await TemporaryChatHistoryStore().deleteDelivery(
+        accountId: scope.accountId,
+        sessionId: id,
+        role: role,
+      );
+    } catch (_) {
+      // Server revocation remains authoritative even if local storage fails.
+    }
+  }
+
+  Future<void> _routeTemporaryQueue(
+    String type,
+    Map<String, dynamic> data,
+  ) async {
+    final scope = _temporaryScope();
+    final id = data['sessionId'];
+    if (!_temporaryQueueClientReady || scope == null || id is! String) return;
+    final receiver = _temporaryQueueReceivers[id];
+    if (receiver == null ||
+        !_temporaryQueuePublished.contains(id) ||
+        !_temporaryCurrent(scope))
+      return;
+    if (type == 'temporary_message') {
+      await receiver.accept(data);
+    } else if (type == 'temporary_delivery_ack_status_v1') {
+      await receiver.acknowledge(data);
+    } else if (type == 'temporary_delivery_available_v1') {
+      await receiver.resume();
+    }
+    // Empty and error events cannot advance the ratchet or retire receipts.
+  }
+
+  // A legacy server must never bypass required owner consent. This proof is
+  // bound to the authenticated WebSocket generation/account, not stored.
+  _TemporaryScope? _temporaryApprovalVerifiedScope;
+  final Map<String, temp_e2ee.TemporarySignalE2eeService>
+  _temporaryE2eeServices = {};
+  final Map<String, Completer<bool>> _temporaryPublishRequests = {};
+  final Map<String, Completer<bool>> _temporarySendRequests = {};
+  final Map<String, Completer<Map<String, dynamic>>> _temporaryBundleRequests =
+      {};
+  // The server does not echo request IDs for temporary key operations.
+  // After a timeout, a late reply could match a retry on the same socket.
+  // Fail closed until a fresh authenticated connection.
+  final Set<String> _temporaryUncertainSessions = <String>{};
+
+  _TemporaryScope? _temporaryScope() {
+    final owner = currentUser?.trim() ?? '';
+    final accountId = currentAccountId?.trim() ?? '';
+    final channel = _channel;
+    if (!isAuthenticated ||
+        owner.isEmpty ||
+        accountId.isEmpty ||
+        channel == null) {
+      return null;
+    }
+    return (
+      generation: _connectionGeneration,
+      channel: channel,
+      owner: owner,
+      accountId: accountId,
+    );
+  }
+
+  bool _temporaryCurrent(_TemporaryScope scope) =>
+      TemporaryE2eeScopeGuard.isCurrent(
+        eventGeneration: scope.generation,
+        currentGeneration: _connectionGeneration,
+        eventChannel: scope.channel,
+        currentChannel: _channel,
+        isAuthenticated: isAuthenticated,
+        expectedOwner: scope.owner,
+        activeOwner: currentUser,
+        expectedAccountId: scope.accountId,
+        activeAccountId: currentAccountId,
+      );
+
+  temp_e2ee.TemporarySignalE2eeService _temporaryService(
+    String sessionId,
+    String role,
+    _TemporaryScope scope,
+  ) => _temporaryE2eeServices.putIfAbsent(
+    '${scope.accountId}:$sessionId:$role',
+    () => temp_e2ee.TemporarySignalE2eeService(accountId: scope.accountId),
+  );
+
+  final Set<String> _enigmaCleanupRunning = <String>{};
+
+  Future<void> _retryEnigmaCleanup() async {
+    final scope = _temporaryScope();
+    if (scope == null || !_enigmaV2ClientReady) return;
+    final account = scope.accountId;
+    if (!_enigmaCleanupRunning.add(account)) return;
+    try {
+      final store = TemporaryRecoveryStore();
+      final pending = await store.pendingConfirmedRevocations(account);
+      for (final id in pending) {
+        if (!_temporaryCurrent(scope)) return;
+        _temporaryUncertainSessions.add(id);
+        try {
+          await _purgeEndedTemporaryQueue(id, scope);
+          final cleaned = await store.retryConfirmedRevocation(account, id);
+          if (cleaned && _temporaryCurrent(scope)) {
+            _send('enigma_session_cleanup_ack_v2', {'sessionId': id});
+          }
+        } catch (_) {
+          // Retain pending cleanup for another authenticated attempt.
+        }
+      }
+    } catch (_) {
+      // Never authorize recovery using an unreadable cleanup journal.
+    } finally {
+      _enigmaCleanupRunning.remove(account);
+    }
+  }
+
+  void _clearTemporaryRuntime() {
+    _enigmaV2VerifiedScope = null;
+    _enigmaV2Routes.clear();
+    _enigmaV2Senders.clear();
+    _enigmaV2Keys.clear();
+    _enigmaV2Resumers.clear();
+    _temporaryApprovalVerifiedScope = null;
+    _temporaryRoles.clear();
+    for (final timer in _temporaryQueueExpiryTimers.values) {
+      timer.cancel();
+    }
+    _temporaryQueueExpiryTimers.clear();
+    _temporaryQueueReceivers.clear();
+    _temporaryQueueKeys.clear();
+    _temporaryQueuePublished.clear();
+    _temporaryE2eeServices.clear();
+    _temporaryUncertainSessions.clear();
+    for (final request in _temporaryPublishRequests.values) {
+      if (!request.isCompleted) request.complete(false);
+    }
+    _temporaryPublishRequests.clear();
+    for (final request in _temporarySendRequests.values) {
+      if (!request.isCompleted) request.complete(false);
+    }
+    _temporarySendRequests.clear();
+    for (final request in _temporaryBundleRequests.values) {
+      if (!request.isCompleted) {
+        request.completeError(StateError('Temporary E2EE connection closed'));
+      }
+    }
+    _temporaryBundleRequests.clear();
+  }
 
   bool get e2eeEnabled => _e2eeEnabled;
 
@@ -350,11 +1189,9 @@ class SocketService {
           if (generation != _connectionGeneration ||
               !identical(channel, _channel))
             throw StateError('Transfer handoff superseded');
-          unawaited(_handleRawMessage(
-            raw,
-            generation: generation,
-            channel: channel,
-          ));
+          unawaited(
+            _handleRawMessage(raw, generation: generation, channel: channel),
+          );
         });
       } catch (_) {
         /* Same generation disconnect below handles recovery. */
@@ -586,6 +1423,7 @@ class SocketService {
       }
 
       if (type == 'login_success') {
+        _clearTemporaryRuntime();
         _authenticated = true;
         recoveryConfigured = data['recoveryConfigured'] is bool
             ? data['recoveryConfigured'] as bool
@@ -620,6 +1458,11 @@ class SocketService {
           // platform and Signal bootstrap so secure-store/network latency does
           // not make a valid login appear frozen.
           _notifyHandlers(message);
+
+          unawaited(_retryEnigmaCleanup());
+
+          // Fetch anonymous invitations after authenticated login.
+          _send('enigma_direct_invite_pending_get', const {});
 
           final mediaToken = data['mediaToken']?.toString().trim() ?? '';
           final mediaPort =
@@ -723,6 +1566,25 @@ class SocketService {
         final to = data['to']?.toString().trim() ?? '';
         final peer = from.toLowerCase() == me ? to : from;
         if (peer.isNotEmpty) {
+          final previousStatus =
+              _communicationStates[peer.toLowerCase()]?['status'];
+          if (me.isNotEmpty &&
+              from.isNotEmpty &&
+              to.isNotEmpty &&
+              (from.toLowerCase() == me || to.toLowerCase() == me) &&
+              from.toLowerCase() != to.toLowerCase() &&
+              data['status'] == 'accepted' &&
+              previousStatus == 'pending' &&
+              !_receivingOfflineMessages) {
+            unawaited(
+              FenyvoSoundService.instance.playChat(
+                FenyvoSound.invitationAccepted,
+                scope: ChatMuteScope.privateChat,
+                chatId: peer,
+              ),
+            );
+          }
+
           _communicationStates[peer.toLowerCase()] = {'contact': peer, ...data};
         }
       }
@@ -745,6 +1607,51 @@ class SocketService {
       // ======================================
       // ОФЛАЙН-СООБЩЕНИЯ ПОЛУЧЕНЫ
       // ======================================
+
+      // Persist deletion before acknowledging it to the server.
+      if (type == 'message_deleted') {
+        final owner = currentUser?.trim() ?? '';
+        final id = data['messageId']?.toString().trim() ?? '';
+        final from = data['from']?.toString().trim() ?? '';
+        final to = data['to']?.toString().trim() ?? '';
+        final peer = from == owner ? to : from;
+        if (isAuthenticated &&
+            owner.isNotEmpty &&
+            id.isNotEmpty &&
+            from.isNotEmpty &&
+            to.isNotEmpty &&
+            from != to &&
+            (owner == from || owner == to) &&
+            peer.isNotEmpty) {
+          final generation = _connectionGeneration;
+          final channel = _channel;
+          unawaited(() async {
+            try {
+              final persisted = await StorageService.deleteForEveryoneDurably(
+                currentUser: owner,
+                peer: peer,
+                messageId: id,
+                from: from,
+                to: to,
+              );
+              if (data['enigmaInviteDeletion'] == true &&
+                  persisted &&
+                  isAuthenticated &&
+                  currentUser?.trim() == owner &&
+                  _connectionGeneration == generation &&
+                  identical(_channel, channel)) {
+                _send('enigma_invite_delete_ack', {
+                  'messageId': id,
+                  'from': from,
+                  'to': to,
+                });
+              }
+            } catch (error) {
+              print('ENIGMA: deletion persistence failed: $error');
+            }
+          }());
+        }
+      }
 
       if (type == 'offline_messages_complete') {
         _receivingOfflineMessages = false;
@@ -933,7 +1840,10 @@ class SocketService {
                   ).applyIfChanged(username, data, isCurrent: current);
                 }
                 if (!updated) {
-                  if (!isAuthenticated || generation != _connectionGeneration || !identical(channel, _channel)) throw StateError('E2EE response connection changed');
+                  if (!isAuthenticated ||
+                      generation != _connectionGeneration ||
+                      !identical(channel, _channel))
+                    throw StateError('E2EE response connection changed');
                   await SignalE2eeService.instance.processRemoteBundle(
                     username,
                     data,
@@ -985,6 +1895,302 @@ class SocketService {
             );
           }
         }
+      }
+
+      // Temporary messages are never forwarded to UI as raw ciphertext or
+      // plaintext. Only successfully decrypted, session-bound payloads pass.
+      if (type == 'enigma_session_cleanup_ack_status_v2') {
+        final scope = _temporaryScope();
+        final id = data['sessionId'];
+        if (scope != null &&
+            _enigmaV2ClientReady &&
+            data['success'] == true &&
+            id is String &&
+            RegExp(r'^[a-f0-9]{48}$').hasMatch(id)) {
+          try {
+            await TemporaryRecoveryStore().confirmCleanupAcknowledged(
+              scope.accountId,
+              id,
+            );
+          } catch (_) {
+            // Retain the journal until acknowledgement persistence succeeds.
+          }
+        }
+        return;
+      }
+
+      if (type == 'temporary_contact_ended') {
+        final endedScope = _temporaryScope();
+        if (endedScope == null) return;
+        final id = data['sessionId']?.toString().trim().toLowerCase() ?? '';
+        if (!RegExp(r'^[a-f0-9]{48}$').hasMatch(id)) return;
+        // Server authenticates the recipient and authorizes this revocation.
+        // A restored guest may already have lost the in-memory role, so
+        // suppressing the event here would leave their chat screen open.
+        _temporaryRoles.remove(id);
+        _temporaryUncertainSessions.add(id);
+        if (_enigmaV2ClientReady) {
+          try {
+            await TemporaryRecoveryStore().rememberConfirmedRevocation(
+              endedScope.accountId,
+              id,
+            );
+          } catch (_) {
+            // Continue best-effort immediate cleanup.
+          }
+        }
+        await _purgeEndedTemporaryQueue(id, endedScope);
+        try {
+          final store = TemporaryRecoveryStore();
+          if (_enigmaV2ClientReady) {
+            final cleaned = await store.retryConfirmedRevocation(
+              endedScope.accountId,
+              id,
+            );
+            if (cleaned &&
+                _temporaryCurrent(endedScope) &&
+                data['deliveryProtocolVersion'] == 2) {
+              _send('enigma_session_cleanup_ack_v2', {'sessionId': id});
+            }
+          } else {
+            await store.purgeConfirmedEndedSession(endedScope.accountId, id);
+          }
+        } catch (_) {
+          // Keep recovery metadata when secure cleanup cannot be confirmed.
+        }
+        if (!_temporaryCurrent(endedScope)) return;
+        _temporaryE2eeServices.remove(id);
+        _temporaryE2eeServices.remove(
+          endedScope.accountId + ':' + id + ':owner',
+        );
+        _temporaryE2eeServices.remove(
+          endedScope.accountId + ':' + id + ':guest',
+        );
+        _notifyHandlers(message);
+        return;
+      }
+
+      if (type == 'temporary_contact_joined' &&
+          (data['deliveryProtocolVersion'] == 2 || data['asyncVersion'] == 1)) {
+        final scope = _temporaryScope();
+        if (scope == null ||
+            !_enigmaV2ClientReady ||
+            !_temporaryQueueClientReady)
+          return;
+        if (!TemporaryDeliveryProtocol.admitsV2Session(
+          data,
+          clientReady: _enigmaV2ClientReady,
+        ))
+          return;
+        final lifetime = EnigmaSessionLifetime.fromServer(
+          data,
+          DateTime.now().toUtc(),
+        );
+        final id = data['sessionId'];
+        final role = data['role'];
+        if (lifetime == null ||
+            id is! String ||
+            role is! String ||
+            _temporaryUncertainSessions.contains(id))
+          return;
+        if (_enigmaV2Keys.containsKey(id) ||
+            _temporaryQueueKeys.containsKey(id) ||
+            _temporaryRoles.containsKey(id))
+          return;
+        _notifyHandlers({
+          'type': 'enigma_v2_activation_required',
+          'data': Map<String, dynamic>.from(data),
+        });
+        return;
+      }
+
+      if (type == 'temporary_contact_joined') {
+        final scope = _temporaryScope();
+        if (scope == null) return;
+        if (data['success'] == false) {
+          _notifyHandlers(message);
+          return;
+        }
+        if (TemporaryDeliveryProtocol.admitsQueuedSession(
+          data,
+          clientReady: _temporaryQueueClientReady,
+        )) {
+          final installed = await _installTemporaryQueueReceiver(data, scope);
+          if (!_temporaryCurrent(scope)) return;
+          final id = data['sessionId'];
+          final role = data['role'];
+          if (installed &&
+              id is String &&
+              role is String &&
+              _temporaryKeyScopeCurrent(id, role, scope)) {
+            _notifyHandlers(message);
+          } else {
+            // Duplicate confirmations must not invalidate a live session.
+            final existing = id is String ? _temporaryQueueKeys[id] : null;
+            if (existing != null && existing.role == role && existing.current())
+              return;
+            _notifyHandlers({
+              'type': 'temporary_contact_joined',
+              'data': <String, dynamic>{
+                'success': false,
+                'code': 'queue_session_unavailable',
+              },
+            });
+          }
+          return;
+        }
+        if (!TemporaryDeliveryProtocol.admitsLegacySession(data)) {
+          _notifyHandlers({
+            'type': 'temporary_contact_joined',
+            'data': <String, dynamic>{
+              'success': false,
+              'code': 'delivery_mode_mismatch',
+            },
+          });
+          return;
+        }
+        final sessionId =
+            data['sessionId']?.toString().trim().toLowerCase() ?? '';
+        final role = data['role']?.toString().trim().toLowerCase() ?? '';
+        try {
+          temp_e2ee.TemporarySignalE2eeService.identityForSession(
+            sessionId,
+            role,
+          );
+        } catch (_) {
+          return;
+        }
+        if (_temporaryQueueKeys.containsKey(sessionId)) return;
+        _temporaryRoles[sessionId] = role;
+        _notifyHandlers(message);
+        unawaited(_prepareTemporaryE2ee(sessionId, role));
+        return;
+      }
+
+      if (type == 'temporary_e2ee_bundle_published') {
+        final scope = _temporaryScope();
+        if (scope == null) return;
+        final sessionId =
+            data['sessionId']?.toString().trim().toLowerCase() ?? '';
+        final request = _temporaryPublishRequests.remove(sessionId);
+        if (request != null && !request.isCompleted) {
+          request.complete(data['ok'] == true);
+        }
+        return;
+      }
+
+      if (type == 'temporary_e2ee_prekey_bundle') {
+        final scope = _temporaryScope();
+        if (scope == null) return;
+        final sessionId =
+            data['sessionId']?.toString().trim().toLowerCase() ?? '';
+        final request = _temporaryBundleRequests.remove(sessionId);
+        if (request != null && !request.isCompleted) {
+          if (data['available'] == true &&
+              data['version'] == 2 &&
+              data['protocol'] == 'signal-pqxdh-double-ratchet') {
+            request.complete(Map<String, dynamic>.from(data));
+          } else {
+            request.completeError(
+              StateError('Temporary E2EE keys unavailable'),
+            );
+          }
+        }
+        return;
+      }
+
+      if (type == 'temporary_message_status') {
+        if (_temporaryScope() == null) return;
+        final id = data['sessionId']?.toString() ?? '';
+        final mid = data['messageId']?.toString() ?? '';
+        final request = _temporarySendRequests['$id/$mid'];
+        if (request != null && !request.isCompleted) {
+          request.complete(
+            _temporaryQueueKeys.containsKey(id)
+                ? TemporaryDeliveryProtocol.acceptedQueuedSend(data)
+                : TemporaryDeliveryProtocol.acceptedSend(data),
+          );
+        }
+        return;
+      }
+
+      if (TemporaryDeliveryProtocol.isV2Control(type)) {
+        await _routeEnigmaV2(type, data);
+        return;
+      }
+      if (TemporaryDeliveryProtocol.isQueueControl(type)) {
+        await _routeTemporaryQueue(type, data);
+        return;
+      }
+
+      if (type == 'temporary_message') {
+        // Queue traffic must never reach the legacy Signal ratchet.
+        if (!TemporaryDeliveryProtocol.isLegacyEnvelope(data)) {
+          await _routeTemporaryQueue(type, data);
+          return;
+        }
+        final scope = _temporaryScope();
+        if (scope == null) return;
+        final sessionId =
+            data['sessionId']?.toString().trim().toLowerCase() ?? '';
+        final role = data['role']?.toString().trim().toLowerCase() ?? '';
+        final messageId = data['messageId']?.toString().trim() ?? '';
+        final outerTime = data['time']?.toString() ?? '';
+        if (messageId.isEmpty ||
+            outerTime.isEmpty ||
+            _temporaryRoles[sessionId] != role ||
+            data['e2ee'] != true ||
+            data['e2eeVersion'] != 2 ||
+            data['e2eeProtocol'] != 'signal')
+          return;
+        try {
+          final localId = temp_e2ee
+              .TemporarySignalE2eeService.identityForSession(sessionId, role);
+          final peerId =
+              temp_e2ee.TemporarySignalE2eeService.peerIdentityForSession(
+                sessionId,
+                role,
+              );
+          final service = _temporaryService(sessionId, role, scope);
+          await service.initializeForIdentity(localId);
+          if (!_temporaryCurrent(scope)) return;
+          final decrypted = await service.decrypt(peerId, data);
+          if (!_temporaryCurrent(scope)) return;
+          if (decrypted['sessionId']?.toString() != sessionId ||
+              decrypted['messageId']?.toString() != messageId ||
+              decrypted['time']?.toString() != outerTime ||
+              (decrypted['text']?.toString() ?? '').isEmpty) {
+            throw const FormatException('Temporary E2EE envelope mismatch');
+          }
+          _notifyHandlers({
+            'type': 'temporary_message',
+            'data': <String, dynamic>{
+              'sessionId': sessionId,
+              'role': role,
+              'messageId': messageId,
+              'time': outerTime,
+              'text': decrypted['text'],
+              'e2ee': true,
+              'e2eeVersion': 2,
+              'e2eeProtocol': 'signal',
+            },
+          });
+          if (data['cipherType'] == 3) {
+            unawaited(_prepareTemporaryE2ee(sessionId, role));
+          }
+        } catch (_) {
+          if (_temporaryCurrent(scope)) {
+            _notifyHandlers({
+              'type': 'temporary_message_error',
+              'data': <String, dynamic>{
+                'sessionId': sessionId,
+                'messageId': messageId,
+                'reason': 'Не удалось расшифровать временное сообщение',
+              },
+            });
+          }
+        }
+        return;
       }
 
       if (type == 'e2ee_message_error') {
@@ -1292,20 +2498,68 @@ class SocketService {
         if (from.isNotEmpty &&
             text.isNotEmpty &&
             from != currentUser &&
+            !_receivingOfflineMessages &&
+            AppVisibility.instance.foreground &&
+            from == _activeChatUser) {
+          unawaited(
+            FenyvoSoundService.instance.playChat(
+              FenyvoSound.incoming,
+              scope: ChatMuteScope.privateChat,
+              chatId: from,
+              eventCurrent: () => _activeChatUser == from,
+            ),
+          );
+        }
+
+        if (from.isNotEmpty &&
+            text.isNotEmpty &&
+            from != currentUser &&
             AppVisibility.shouldNotify(
               foreground: AppVisibility.instance.foreground,
               sameChat: from == _activeChatUser,
             ) &&
             !_receivingOfflineMessages) {
-          unawaited(
-            NotificationService.instance.showMessageNotification(
-              from: from,
-              message: text,
-              messageType: messageType,
-              voiceDurationMs: voiceDurationMs,
-              fileName: fileName,
-            ),
-          );
+          unawaited(() async {
+            final account = currentAccountId;
+            final owner = currentUser;
+            final generation = deviceTransferSessionGeneration;
+
+            bool current() =>
+                isAuthenticated &&
+                currentAccountId == account &&
+                currentUser == owner &&
+                deviceTransferSessionGeneration == generation;
+
+            bool silent = false;
+
+            if ((Platform.isWindows || Platform.isAndroid) && account != null) {
+              try {
+                silent = !await ChatMuteStore().allowsSound(
+                  accountId: account,
+                  scope: ChatMuteScope.privateChat,
+                  chatId: from,
+                  now: DateTime.now(),
+                );
+              } catch (_) {
+                silent = true;
+              }
+
+              if (!current()) return;
+            }
+
+            try {
+              await NotificationService.instance.showMessageNotification(
+                from: from,
+                message: text,
+                messageType: messageType,
+                voiceDurationMs: voiceDurationMs,
+                fileName: fileName,
+                silent: silent,
+              );
+            } catch (_) {
+              // Notification failure must not interrupt messaging.
+            }
+          }());
 
           print(
             '🔔 Уведомление о сообщении: '
@@ -1396,21 +2650,67 @@ class SocketService {
             from.isNotEmpty &&
             from != currentUser &&
             !callScoped &&
+            !_receivingOfflineMessages &&
+            AppVisibility.instance.foreground &&
+            activeGroupId == groupId) {
+          unawaited(
+            FenyvoSoundService.instance.playChat(
+              FenyvoSound.incoming,
+              scope: ChatMuteScope.groupChat,
+              chatId: groupId,
+              eventCurrent: () => activeGroupId == groupId,
+            ),
+          );
+        }
+
+        if (groupId.isNotEmpty &&
+            from.isNotEmpty &&
+            from != currentUser &&
+            !callScoped &&
             AppVisibility.shouldNotify(
               foreground: AppVisibility.instance.foreground,
               sameChat: activeGroupId == groupId,
             )) {
-          unawaited(
-            NotificationService.instance
-                .showGroupMessageNotification(
-                  groupId: groupId,
-                  from: from,
-                  message: data['text']?.toString() ?? 'Новое сообщение',
-                )
-                .catchError((Object error) {
-                  print('Уведомление группы недоступно: $error');
-                }),
-          );
+          unawaited(() async {
+            final account = currentAccountId;
+            final owner = currentUser;
+            final generation = deviceTransferSessionGeneration;
+            final message = data['text']?.toString() ?? 'Новое сообщение';
+
+            bool current() =>
+                isAuthenticated &&
+                currentAccountId == account &&
+                currentUser == owner &&
+                deviceTransferSessionGeneration == generation;
+
+            bool silent = false;
+
+            if ((Platform.isWindows || Platform.isAndroid) && account != null) {
+              try {
+                silent = !await ChatMuteStore().allowsSound(
+                  accountId: account,
+                  scope: ChatMuteScope.groupChat,
+                  chatId: groupId,
+                  now: DateTime.now(),
+                );
+              } catch (_) {
+                silent = true;
+              }
+
+              if (!current()) return;
+            }
+
+            try {
+              await NotificationService.instance.showGroupMessageNotification(
+                groupId: groupId,
+                from: from,
+                message: message,
+                silent: silent,
+              );
+            } catch (_) {
+              // Notification failure must not interrupt messaging.
+            }
+          }());
         }
       }
 
@@ -1420,11 +2720,58 @@ class SocketService {
         final reactionAdded = data['reactionAdded'] == true;
 
         if (reactionAdded && changedBy.isNotEmpty && changedBy != currentUser) {
-          unawaited(
-            NotificationService.instance.showReactionNotification(
-              from: changedBy,
-            ),
-          );
+          if (AppVisibility.instance.foreground &&
+              changedBy == _activeChatUser &&
+              !_receivingOfflineMessages) {
+            unawaited(
+              FenyvoSoundService.instance.playChat(
+                FenyvoSound.reactionReceived,
+                scope: ChatMuteScope.privateChat,
+                chatId: changedBy,
+                eventCurrent: () => _activeChatUser == changedBy,
+              ),
+            );
+          } else {
+            unawaited(() async {
+              final account = currentAccountId;
+              final owner = currentUser;
+              final generation = deviceTransferSessionGeneration;
+
+              bool current() =>
+                  isAuthenticated &&
+                  currentAccountId == account &&
+                  currentUser == owner &&
+                  deviceTransferSessionGeneration == generation;
+
+              if (account == null || account.isEmpty || !current()) {
+                return;
+              }
+
+              var silent = true;
+
+              try {
+                silent = !await ChatMuteStore().allowsSound(
+                  accountId: account,
+                  scope: ChatMuteScope.privateChat,
+                  chatId: changedBy,
+                  now: DateTime.now(),
+                );
+              } catch (_) {
+                // Keep the visual notification without unexpected audio.
+              }
+
+              if (!current()) return;
+
+              try {
+                await NotificationService.instance.showReactionNotification(
+                  from: changedBy,
+                  silent: silent,
+                );
+              } catch (_) {
+                // Notification failure must not interrupt messaging.
+              }
+            }());
+          }
 
           print(
             '❤️ Уведомление о реакции: '
@@ -1716,6 +3063,13 @@ class SocketService {
         return;
       }
 
+      // Refresh anonymous invitations after server-side decline.
+      // The refreshed list, not the outgoing frame, controls the UI.
+      if (type == 'enigma_direct_invite_decline_status' &&
+          isAuthenticated &&
+          data['processed'] == true) {
+        _send('enigma_direct_invite_pending_get', const {});
+      }
       // Never trust an externally supplied internal edit event.
       // Genuine edits are dispatched directly after Signal decryption.
       // Internal edit acknowledgements originate only from the validated
@@ -1738,7 +3092,110 @@ class SocketService {
   // FCM TOKEN
   // ========================================
 
+  void _refreshPushLanguageOnResume() {
+    if (AppVisibility.instance.foreground) _refreshPushLanguage();
+  }
+
+  void _refreshPushLanguage() {
+    if (Platform.isAndroid && isAuthenticated) _sendFcmToken();
+  }
+
+  static const bool _backgroundPushBindingEnabled = bool.fromEnvironment(
+    'FENYVO_BACKGROUND_PUSH_BINDING_TEST',
+    defaultValue: false,
+  );
+
+  int _backgroundPushRevision = 0;
+
+  Future<void> _clearBackgroundPushBinding() async {
+    ++_backgroundPushRevision;
+
+    if (!_backgroundPushBindingEnabled || !Platform.isAndroid) {
+      return;
+    }
+
+    await BackgroundPushAccountStore().clear();
+    await BackgroundPushReceiptStore().clear();
+  }
+
+  Future<void> _prepareBackgroundPushBinding(String token) async {
+    if (!_backgroundPushBindingEnabled ||
+        !Platform.isAndroid ||
+        !isAuthenticated) {
+      return;
+    }
+
+    final account = currentAccountId;
+    final owner = currentUser;
+    final generation = _connectionGeneration;
+    final channel = _channel;
+
+    if (account == null || owner == null || channel == null || token.isEmpty) {
+      return;
+    }
+
+    final revision = ++_backgroundPushRevision;
+
+    bool current() =>
+        revision == _backgroundPushRevision &&
+        isAuthenticated &&
+        currentAccountId == account &&
+        currentUser == owner &&
+        generation == _connectionGeneration &&
+        identical(channel, _channel) &&
+        FirebaseMessagingService.instance.token?.trim() == token;
+
+    try {
+      final store = BackgroundPushAccountStore();
+
+      final restored = await store.restoreForAccount(
+        accountId: account,
+        token: token,
+        isCurrent: current,
+      );
+
+      if (!current()) return;
+
+      final binding =
+          restored ??
+          BackgroundPushAccountBinding.create(account, token: token);
+
+      if (!current()) return;
+
+      if (restored == null) {
+        await store.clear();
+
+        if (!current()) return;
+
+        await BackgroundPushReceiptStore().clear();
+
+        if (!current()) return;
+      } else {
+        await BackgroundPushReceiptStore().prune(DateTime.now());
+
+        if (!current()) return;
+      }
+
+      await BackgroundPushAccountStore().bind(binding, isCurrent: current);
+
+      if (!current()) return;
+
+      _send('register_fcm_token', {
+        'token': token,
+        'pushChannelsVersion': 2,
+        'pushLanguage':
+            push_lang.AppLanguageService.instance.locale?.languageCode ??
+            push_ui.PlatformDispatcher.instance.locale.languageCode,
+        'localPushVersion': 1,
+        'registrationId': binding.registrationId,
+      });
+    } catch (_) {
+      // Do not advertise an unverified registration.
+    }
+  }
+
   void _sendFcmToken() {
+    if (!isAuthenticated) return;
     final username = currentUser?.trim() ?? '';
 
     final token = FirebaseMessagingService.instance.token?.trim() ?? '';
@@ -1761,7 +3218,17 @@ class SocketService {
       return;
     }
 
-    _send('register_fcm_token', {'token': token});
+    if (_backgroundPushBindingEnabled && Platform.isAndroid) {
+      unawaited(_prepareBackgroundPushBinding(token));
+    }
+
+    _send('register_fcm_token', {
+      'token': token,
+      if (Platform.isAndroid) 'pushChannelsVersion': 2,
+      'pushLanguage':
+          push_lang.AppLanguageService.instance.locale?.languageCode ??
+          push_ui.PlatformDispatcher.instance.locale.languageCode,
+    });
 
     print(
       '🔥 FCM token отправлен на сервер '
@@ -1800,6 +3267,7 @@ class SocketService {
     _isConnected = false;
     pendingDeviceTransfer.value = null;
     _authenticated = false;
+    _clearTemporaryRuntime();
     _e2eeSendingIds.clear();
     final publishRequest = _e2eePublishRequest;
     _e2eePublishRequest = null;
@@ -1998,6 +3466,16 @@ class SocketService {
     _manualDisconnect = false;
 
     pendingDeviceTransfer.value = null;
+    _clearTemporaryRuntime();
+
+    if (_backgroundPushBindingEnabled && Platform.isAndroid) {
+      if (currentUser != null && currentUser != user) {
+        unawaited(_clearBackgroundPushBinding().catchError((Object _) {}));
+      } else {
+        ++_backgroundPushRevision;
+      }
+    }
+
     _accountIdentity.clear();
     currentUser = user;
 
@@ -2377,6 +3855,40 @@ class SocketService {
     return communicationState(username)?['status'] == 'accepted';
   }
 
+  void requestEnigmaRegularChat(String sessionId) {
+    final id = sessionId.trim();
+    if (!isAuthenticated || id.isEmpty) return;
+    _send('enigma_regular_chat_request', {
+      'sessionId': id,
+      'requestVersion': 2,
+    });
+  }
+
+  bool cancelEnigmaRegularChat(String sessionId, String requestId) {
+    if (!isAuthenticated ||
+        sessionId.isEmpty ||
+        !RegExp(r'^[a-f0-9]{32}$').hasMatch(requestId))
+      return false;
+    return _send('enigma_regular_chat_cancel', {
+      'sessionId': sessionId,
+      'requestId': requestId,
+    });
+  }
+
+  void respondEnigmaRegularChat(
+    String sessionId, {
+    required bool accepted,
+    String? requestId,
+  }) {
+    final id = sessionId.trim();
+    if (!isAuthenticated || id.isEmpty) return;
+    _send('enigma_regular_chat_decision', {
+      'sessionId': id,
+      'accepted': accepted,
+      if (requestId != null) 'requestId': requestId,
+    });
+  }
+
   void requestCommunication(String username, {String message = ''}) {
     final user = username.trim();
     if (user.isEmpty) return;
@@ -2514,6 +4026,7 @@ class SocketService {
     Map<String, dynamic>? sharedContact,
     int autoDeleteAfterReadSeconds = 0,
     int autoDeleteUnreadSeconds = 0,
+    String? enigmaInviteToken,
   }) {
     final target = to.trim();
 
@@ -2532,6 +4045,12 @@ class SocketService {
       'autoDeleteAfterReadSeconds': autoDeleteAfterReadSeconds,
       'autoDeleteUnreadSeconds': autoDeleteUnreadSeconds,
     };
+
+    if (enigmaInviteToken != null) {
+      final token = enigmaInviteToken.trim().toLowerCase();
+      if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(token)) return '';
+      messageData['enigmaInviteToken'] = token;
+    }
 
     if (replyTo != null) {
       final replyId = replyTo['id']?.toString().trim() ?? '';
@@ -2592,6 +4111,1643 @@ class SocketService {
       unawaited(_sendE2eeMessage(Map<String, dynamic>.from(messageData)));
     }
     return messageData['id'].toString();
+  }
+
+  /// Require protocol-v1 response on this exact account/socket before Trust
+  /// creates or joins a link. Older public servers ignore this event.
+  Future<bool> supportsTemporaryOwnerApproval() async {
+    final scope = _temporaryScope();
+    if (scope == null) return false;
+    final random = Random.secure();
+    final requestId = List<int>.generate(
+      16,
+      (_) => random.nextInt(256),
+    ).map((part) => part.toRadixString(16).padLeft(2, '0')).join();
+    final answer = Completer<bool>();
+    void handler(Map<String, dynamic> message) {
+      if (!_temporaryCurrent(scope) ||
+          message['type'] != 'temporary_contact_capabilities')
+        return;
+      final raw = message['data'];
+      if (raw is! Map) return;
+      final data = Map<String, dynamic>.from(raw);
+      if (data['requestId']?.toString() != requestId) return;
+      if (!answer.isCompleted) {
+        _enigmaV2VerifiedScope = TemporaryDeliveryProtocol.supportsV2(data)
+            ? scope
+            : null;
+      }
+      if (!answer.isCompleted) {
+        answer.complete(
+          data['approvalVersion'] == 1 && data['ownerApprovalRequired'] == true,
+        );
+      }
+    }
+
+    addMessageHandler(handler);
+    try {
+      if (!_send('temporary_contact_capabilities_get', <String, dynamic>{
+        'requestId': requestId,
+      }))
+        return false;
+      final supported = await answer.future.timeout(const Duration(seconds: 4));
+      if (supported && _temporaryCurrent(scope)) {
+        _temporaryApprovalVerifiedScope = scope;
+        return true;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    } finally {
+      removeMessageHandler(handler);
+    }
+  }
+
+  /// Sends an anonymous ENIGMA invitation to a specific account.
+  /// A successful return means only that the socket accepted the frame,
+  /// not that the recipient received or accepted the invitation.
+  /// Requests server-side revocation of an anonymous invitation.
+  /// A true result confirms only that the WebSocket frame was queued.
+  bool declineEnigmaDirectInvite(String token) {
+    final scope = _temporaryScope();
+    if (scope == null || !_temporaryCurrent(scope)) return false;
+    final key = token.trim().toLowerCase();
+    if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(key)) return false;
+    return _send('enigma_direct_invite_decline', <String, dynamic>{
+      'token': key,
+    });
+  }
+
+  Future<bool> cancelEnigmaInvitation(String token) async {
+    final scope = _temporaryScope();
+    if (scope == null || !_temporaryCurrent(scope)) return false;
+    final key = token.trim().toLowerCase();
+    if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(key)) return false;
+    final requestId =
+        DateTime.now().microsecondsSinceEpoch.toString() +
+        Random.secure().nextInt(1 << 32).toString();
+    final reply = Completer<bool>();
+    void handler(Map<String, dynamic> message) {
+      if (!_temporaryCurrent(scope) ||
+          message['type'] != 'enigma_invite_cancel_status')
+        return;
+      final data = message['data'];
+      if (data is! Map || data['requestId'] != requestId || reply.isCompleted)
+        return;
+      reply.complete(data['ok'] == true && data['cancelled'] == true);
+    }
+
+    addMessageHandler(handler);
+    try {
+      if (!_send('enigma_invite_cancel', {
+        'token': key,
+        'requestId': requestId,
+      }))
+        return false;
+      final confirmed = await reply.future.timeout(
+        const Duration(seconds: 12),
+        onTimeout: () => false,
+      );
+      if (!confirmed || !_temporaryCurrent(scope)) return false;
+      await TemporaryRecoveryStore().removeV2Consent(
+        scope.accountId,
+        'owner_invite',
+        key,
+      );
+      return _temporaryCurrent(scope);
+    } catch (_) {
+      return false;
+    } finally {
+      removeMessageHandler(handler);
+    }
+  }
+
+  Future<Map<String, dynamic>?> lookupEnigmaNickname(String nickname) async {
+    final scope = _temporaryScope();
+    if (scope == null || !_temporaryCurrent(scope)) return null;
+    final query = nickname.trim();
+    if (query.isEmpty ||
+        query.length > 128 ||
+        query.contains(RegExp(r'[\x00-\x1f]')))
+      return <String, dynamic>{'found': false};
+    final requestId =
+        DateTime.now().microsecondsSinceEpoch.toString() +
+        '-' +
+        Random.secure().nextInt(1 << 32).toString();
+    final reply = Completer<Map<String, dynamic>>();
+    void handler(Map<String, dynamic> message) {
+      if (!_temporaryCurrent(scope) ||
+          message['type'] != 'enigma_nickname_lookup_result')
+        return;
+      final raw = message['data'];
+      if (raw is! Map) return;
+      final data = Map<String, dynamic>.from(raw);
+      if (data['requestId']?.toString() != requestId) return;
+      if (data['found'] is! bool || reply.isCompleted) return;
+      reply.complete(data);
+    }
+
+    addMessageHandler(handler);
+    try {
+      if (!_send('enigma_nickname_lookup', <String, dynamic>{
+        'requestId': requestId,
+        'nickname': query,
+      }))
+        return null;
+      final data = await reply.future.timeout(const Duration(seconds: 8));
+      if (!_temporaryCurrent(scope)) return null;
+      if (data['found'] == true) {
+        final found = data['nickname']?.toString() ?? '';
+        if (found.toLowerCase() != query.toLowerCase()) return null;
+      }
+      return data;
+    } catch (_) {
+      return null;
+    } finally {
+      removeMessageHandler(handler);
+    }
+  }
+
+  Future<Map<String, dynamic>?> sendEnigmaDirectInvite({
+    required String recipient,
+    required String token,
+  }) async {
+    final scope = _temporaryScope();
+    if (scope == null || !_temporaryCurrent(scope)) return null;
+    final to = recipient.trim();
+    final key = token.trim().toLowerCase();
+    if (to.isEmpty ||
+        to.length > 128 ||
+        to.contains(RegExp(r'[\x00-\x1f]')) ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(key) ||
+        to.toLowerCase() == (currentUser?.trim().toLowerCase() ?? '')) {
+      return null;
+    }
+    final requestId =
+        DateTime.now().microsecondsSinceEpoch.toString() +
+        Random.secure().nextInt(1 << 32).toString();
+    final reply = Completer<Map<String, dynamic>?>();
+    void handler(Map<String, dynamic> message) {
+      if (!_temporaryCurrent(scope) ||
+          message['type'] != 'enigma_direct_invite_status')
+        return;
+      final raw = message['data'];
+      if (raw is! Map) return;
+      final data = Map<String, dynamic>.from(raw);
+      if (data['requestId']?.toString() != requestId) return;
+      if (data['processed'] != true) return;
+      final accepted = data['accepted'];
+      if (accepted is bool && !reply.isCompleted) reply.complete(data);
+    }
+
+    addMessageHandler(handler);
+    try {
+      if (!_send('enigma_direct_invite', <String, dynamic>{
+        'requestId': requestId,
+        'to': to,
+        'token': key,
+      }))
+        return null;
+      final result = await reply.future.timeout(const Duration(seconds: 8));
+      if (!_temporaryCurrent(scope)) return null;
+      return result;
+    } catch (_) {
+      return null;
+    } finally {
+      removeMessageHandler(handler);
+    }
+  }
+
+  Future<Map<String, dynamic>?> createTemporaryContact({
+    int durationMinutes = 60,
+    int deliveryVersion = 0,
+    int deliveryProtocolVersion = 1,
+    int inviteDurationMinutes = 1440,
+    int? chatDurationMinutes = 60,
+    bool allowMessages = true,
+    bool allowCalls = false,
+    bool allowFiles = false,
+  }) async {
+    if (!TemporaryDeliveryProtocol.canRequestMode(
+      deliveryVersion,
+      clientReady: _temporaryQueueClientReady,
+    ))
+      return null;
+    final v2 = deliveryProtocolVersion == 2;
+    if (deliveryProtocolVersion != 1 && !v2) return null;
+    if (v2 &&
+        (!_enigmaV2ClientReady ||
+            !_temporaryQueueClientReady ||
+            deliveryVersion != 1 ||
+            !allowMessages ||
+            allowCalls ||
+            allowFiles ||
+            !const <int>[
+              60,
+              1440,
+              10080,
+              43200,
+            ].contains(inviteDurationMinutes) ||
+            !const <int?>[
+              15,
+              60,
+              1440,
+              43200,
+              null,
+            ].contains(chatDurationMinutes)))
+      return null;
+    final scope = _temporaryScope();
+    if (scope == null) return null;
+    if (!await supportsTemporaryOwnerApproval() || !_temporaryCurrent(scope)) {
+      return <String, dynamic>{
+        'success': false,
+        'reason': 'Сервер ещё не поддерживает подтверждение входа',
+      };
+    }
+    if (v2) {
+      final verified = _enigmaV2VerifiedScope;
+      if (verified == null || !_temporaryCurrent(verified)) return null;
+    }
+    final requestId =
+        '${DateTime.now().microsecondsSinceEpoch}-${Random.secure().nextInt(1 << 32)}';
+    final response = Completer<Map<String, dynamic>>();
+    void handler(Map<String, dynamic> message) {
+      if (!_temporaryCurrent(scope) ||
+          message['type'] != 'temporary_contact_created')
+        return;
+      final raw = message['data'];
+      if (raw is! Map) return;
+      final data = Map<String, dynamic>.from(raw);
+      if (data['requestId']?.toString() != requestId) return;
+      if (!response.isCompleted) response.complete(data);
+    }
+
+    addMessageHandler(handler);
+    try {
+      if (!_send('temporary_contact_create', <String, dynamic>{
+        'requestId': requestId,
+        'approvalVersion': 1,
+        'deliveryVersion': deliveryVersion,
+        'durationMinutes': v2 ? inviteDurationMinutes : durationMinutes,
+        if (v2) 'asyncVersion': 1,
+        if (v2) 'deliveryProtocolVersion': 2,
+        if (v2) 'inviteDurationMinutes': inviteDurationMinutes,
+        if (v2) 'chatDurationMinutes': chatDurationMinutes,
+        'allowMessages': allowMessages,
+        'allowCalls': allowCalls,
+        'allowFiles': allowFiles,
+      }))
+        return null;
+      final result = await response.future.timeout(const Duration(seconds: 10));
+      if (!_temporaryCurrent(scope)) return null;
+      if (result['success'] == true &&
+          (result['approvalVersion'] != 1 ||
+              result['ownerApprovalRequired'] != true ||
+              !(v2
+                  ? TemporaryDeliveryProtocol.confirmsV2Invitation(
+                      result,
+                      clientReady: _enigmaV2Negotiated,
+                    )
+                  : TemporaryDeliveryProtocol.confirmsRequestedMode(
+                      result,
+                      deliveryVersion,
+                      clientReady: _temporaryQueueClientReady,
+                    )))) {
+        return <String, dynamic>{
+          'success': false,
+          'reason': 'Сервер не подтвердил безопасный протокол ссылки',
+        };
+      }
+      if (result['success'] == true &&
+          v2 &&
+          (result['asyncVersion'] != 1 ||
+              result['deliveryProtocolVersion'] != 2 ||
+              result['inviteDurationMinutes'] != inviteDurationMinutes ||
+              !result.containsKey('chatDurationMinutes') ||
+              result['chatDurationMinutes'] != chatDurationMinutes)) {
+        return <String, dynamic>{
+          'success': false,
+          'code': 'v2_invitation_not_confirmed',
+        };
+      }
+      if (result['success'] == true &&
+          !v2 &&
+          result['deliveryProtocolVersion'] == 2) {
+        return <String, dynamic>{
+          'success': false,
+          'code': 'delivery_mode_mismatch',
+        };
+      }
+      return result;
+    } catch (_) {
+      return null;
+    } finally {
+      removeMessageHandler(handler);
+    }
+  }
+
+  /// Trust 662E: a legacy production server does not support this endpoint.
+  /// A timeout or malformed response MUST NOT revive a locally saved chat.
+  /// No sessions are registered here; caller must cross-check secure metadata.
+  Future<bool> confirmsTemporaryQueueRevocation(
+    String id,
+    String accountId,
+  ) async {
+    final scope = _temporaryScope();
+    if (!_temporaryQueueClientReady ||
+        scope == null ||
+        scope.accountId != accountId ||
+        !RegExp(r'^[a-f0-9]{48}$').hasMatch(id))
+      return false;
+    final random = Random.secure();
+    final requestId = List<int>.generate(
+      16,
+      (_) => random.nextInt(256),
+    ).map((v) => v.toRadixString(16).padLeft(2, '0')).join();
+    final response = Completer<bool>();
+    void handler(Map<String, dynamic> event) {
+      if (!_temporaryCurrent(scope) ||
+          event['type'] != 'temporary_contact_revocation_status_v1')
+        return;
+      final raw = event['data'];
+      if (raw is! Map ||
+          raw['requestId'] != requestId ||
+          raw['sessionId'] != id)
+        return;
+      if (!response.isCompleted) response.complete(raw['revoked'] == true);
+    }
+
+    addMessageHandler(handler);
+    try {
+      if (!_send('temporary_contact_revocation_get_v1', {
+        'requestId': requestId,
+        'sessionId': id,
+      }))
+        return false;
+      final revoked = await response.future.timeout(const Duration(seconds: 6));
+      if (!revoked || !_temporaryCurrent(scope)) return false;
+      _temporaryUncertainSessions.add(id);
+      await _purgeEndedTemporaryQueue(id, scope);
+      return _temporaryCurrent(scope);
+    } catch (_) {
+      return false;
+    } finally {
+      removeMessageHandler(handler);
+    }
+  }
+
+  Future<List<Map<String, dynamic>>?> fetchConfirmedTemporarySessions({
+    bool includeV2 = false,
+  }) async {
+    final scope = _temporaryScope();
+    if (scope == null ||
+        !await supportsTemporaryOwnerApproval() ||
+        !_temporaryCurrent(scope))
+      return null;
+    if (includeV2) {
+      if (!_enigmaV2ClientReady || !_temporaryQueueClientReady) return null;
+      if (!await supportsTemporaryOwnerApproval() || !_temporaryCurrent(scope))
+        return null;
+      final verified = _enigmaV2VerifiedScope;
+      if (verified == null || !_temporaryCurrent(verified)) return null;
+    }
+    final random = Random.secure();
+    final requestId = List<int>.generate(
+      16,
+      (_) => random.nextInt(256),
+    ).map((v) => v.toRadixString(16).padLeft(2, '0')).join();
+    final response = Completer<List<Map<String, dynamic>>?>();
+    void handler(Map<String, dynamic> event) {
+      if (!_temporaryCurrent(scope) ||
+          event['type'] != 'temporary_contact_sessions_list')
+        return;
+      final raw = event['data'];
+      if (raw is! Map || raw['requestId'] != requestId) return;
+      if (raw['success'] != true ||
+          raw['sessions'] is! List ||
+          (raw['sessions'] as List).length > 100) {
+        if (!response.isCompleted) response.complete(null);
+        return;
+      }
+      final result = <Map<String, dynamic>>[];
+      final seen = <String>{};
+      for (final entry in raw['sessions'] as List) {
+        if (entry is! Map) {
+          if (!response.isCompleted) response.complete(null);
+          return;
+        }
+        final session = Map<String, dynamic>.from(entry);
+        if (session['deliveryProtocolVersion'] == 2) {
+          final id = session['sessionId'];
+          final lifetime = EnigmaSessionLifetime.fromServer(
+            session,
+            DateTime.now().toUtc(),
+          );
+          if (!includeV2 ||
+              !TemporaryDeliveryProtocol.admitsV2Session({
+                ...session,
+                'success': true,
+              }, clientReady: _enigmaV2ClientReady) ||
+              lifetime == null ||
+              id is! String ||
+              !seen.add(id)) {
+            if (!response.isCompleted) response.complete(null);
+            return;
+          }
+          result.add(session);
+          continue;
+        }
+        if (session.containsKey('deliveryProtocolVersion') &&
+            session['deliveryProtocolVersion'] != 1) {
+          if (!response.isCompleted) response.complete(null);
+          return;
+        }
+        final id = session['sessionId']?.toString() ?? '';
+        final role = session['role']?.toString() ?? '';
+        final expiry = DateTime.tryParse(
+          session['expiresAt']?.toString() ?? '',
+        );
+        if (!(TemporaryDeliveryProtocol.admitsLegacySession(session) ||
+                (_temporaryQueueClientReady &&
+                    session['deliveryVersion'] is int &&
+                    session['deliveryVersion'] == 1 &&
+                    session['allowMessages'] == true)) ||
+            !RegExp(r'^[a-f0-9]{48}$').hasMatch(id) ||
+            (role != 'owner' && role != 'guest') ||
+            expiry == null ||
+            !expiry.isAfter(DateTime.now()) ||
+            !seen.add(id)) {
+          if (!response.isCompleted) response.complete(null);
+          return;
+        }
+        result.add(session);
+      }
+      if (!response.isCompleted) response.complete(result);
+    }
+
+    addMessageHandler(handler);
+    try {
+      if (!_send('temporary_contact_sessions_get', {
+        'requestId': requestId,
+        if (_temporaryQueueClientReady) 'deliveryVersion': 1,
+        if (includeV2) 'asyncVersion': 1,
+        if (includeV2) 'deliveryProtocolVersion': 2,
+      })) {
+        return null;
+      }
+      final result = await response.future.timeout(const Duration(seconds: 6));
+      return _temporaryCurrent(scope) ? result : null;
+    } catch (_) {
+      return null;
+    } finally {
+      removeMessageHandler(handler);
+    }
+  }
+
+  /// Called only for sessions matched against encrypted local account metadata
+  /// AND a fresh authenticated server listing. Restore scoped Signal identity
+  /// and publish the bundle before exposing it to the in-memory chat list.
+  /// Publishing a bundle does not prove a peer ratchet is ready to send.
+  Future<TemporaryRecoveryEntry?> bootstrapConfirmedEnigmaV2(
+    String sessionId,
+  ) async {
+    final scope = _temporaryScope();
+    if (scope == null ||
+        !_enigmaV2ClientReady ||
+        !_temporaryQueueClientReady ||
+        !RegExp(r'^[a-f0-9]{48}$').hasMatch(sessionId))
+      return null;
+    bool current() =>
+        _temporaryCurrent(scope) &&
+        !_temporaryUncertainSessions.contains(sessionId);
+    try {
+      final sessions = await fetchConfirmedTemporarySessions(includeV2: true);
+      if (sessions == null || !current() || !_enigmaV2Negotiated) return null;
+      final matches = sessions
+          .where(
+            (row) =>
+                row['sessionId'] == sessionId &&
+                row['deliveryProtocolVersion'] == 2,
+          )
+          .toList();
+      if (matches.length != 1 ||
+          _enigmaV2Keys.containsKey(sessionId) ||
+          _temporaryQueueKeys.containsKey(sessionId) ||
+          _temporaryRoles.containsKey(sessionId))
+        return null;
+      final entry = await TemporaryRecoveryStore().claimConfirmedV2(
+        accountId: scope.accountId,
+        confirmed: matches.single,
+        isCurrent: current,
+      );
+      if (entry == null || !current()) return null;
+      final local = temp_e2ee.TemporarySignalE2eeService.identityForSession(
+        sessionId,
+        entry.role,
+      );
+      final identity =
+          temp_e2ee.TemporarySignalE2eeService.storageIdentityForLocalIdentity(
+            scope.accountId,
+            local,
+          );
+      const storage = FlutterSecureStorage();
+      final tx = TemporaryReceiveTransaction(
+        scope: identity,
+        read: (key) => storage.read(key: key),
+        write: (key, value) => storage.write(key: key, value: value),
+      );
+      final service = _temporaryService(sessionId, entry.role, scope);
+      if (!current()) return null;
+      await service.createStagedPublicBundle(
+        sessionId: sessionId,
+        role: entry.role,
+        transaction: tx,
+      );
+      if (!current() || !entry.validAt(DateTime.now().toUtc())) return null;
+      return current() ? entry : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> reconcileConfirmedEnigmaV2() async {
+    final scope = _temporaryScope();
+    if (scope == null || !_enigmaV2ClientReady || !_temporaryQueueClientReady)
+      return;
+    try {
+      final sessions = await fetchConfirmedTemporarySessions(includeV2: true);
+      if (sessions == null || !_temporaryCurrent(scope)) return;
+      final store = TemporaryRecoveryStore();
+      final local = await store.read(scope.accountId);
+      final consent = await store.readV2Consent(scope.accountId);
+      if (!_temporaryCurrent(scope)) return;
+      for (final row in sessions) {
+        if (!_temporaryCurrent(scope)) return;
+        if (row['deliveryProtocolVersion'] != 2) continue;
+        final id = row['sessionId'];
+        if (id is! String ||
+            _temporaryUncertainSessions.contains(id) ||
+            _enigmaV2Keys.containsKey(id) ||
+            _temporaryQueueKeys.containsKey(id) ||
+            _temporaryRoles.containsKey(id))
+          continue;
+        if (local.any((entry) => entry.sessionId == id)) continue;
+        if (!consent.any(
+          (entry) =>
+              entry['role'] == row['role'] && entry['id'] == row['consentId'],
+        ))
+          continue;
+        _notifyHandlers({
+          'type': 'enigma_v2_activation_required',
+          'data': Map<String, dynamic>.from(row),
+        });
+      }
+    } catch (_) {
+      return;
+    }
+  }
+
+  Future<bool> activateNewlyBootstrappedEnigmaV2({
+    required String sessionId,
+    required void Function(Map<String, dynamic>) onMessage,
+  }) async {
+    final scope = _temporaryScope();
+    if (scope == null) return false;
+    final entry = await bootstrapConfirmedEnigmaV2(sessionId);
+    if (entry == null || !_temporaryCurrent(scope)) return false;
+    final local = temp_e2ee.TemporarySignalE2eeService.identityForSession(
+      sessionId,
+      entry.role,
+    );
+    final identity =
+        temp_e2ee.TemporarySignalE2eeService.storageIdentityForLocalIdentity(
+          scope.accountId,
+          local,
+        );
+    const storage = FlutterSecureStorage();
+    final tx = TemporaryReceiveTransaction(
+      scope: identity,
+      read: (key) => storage.read(key: key),
+      write: (key, value) => storage.write(key: key, value: value),
+    );
+    bool current() =>
+        _temporaryCurrent(scope) &&
+        entry.validAt(DateTime.now().toUtc()) &&
+        !_temporaryUncertainSessions.contains(sessionId);
+    void detach() {
+      if (!identical(_enigmaV2Keys[sessionId]?.transaction, tx)) return;
+      _enigmaV2Routes.remove(sessionId);
+      _enigmaV2Keys.remove(sessionId);
+      _enigmaV2Senders.remove(sessionId);
+      _enigmaV2Resumers.remove(sessionId);
+      _temporaryQueueExpiryTimers.remove(sessionId)?.cancel();
+    }
+
+    try {
+      final sessions = await fetchConfirmedTemporarySessions(includeV2: true);
+      if (sessions == null || !current()) return false;
+      final confirmed = TemporaryRecoveryCodec.confirmedV2(
+        [entry],
+        sessions,
+        DateTime.now().toUtc(),
+      );
+      if (confirmed.length != 1) return false;
+      if (!bindEnigmaV2Transport(
+        sessionId: sessionId,
+        role: entry.role,
+        expiresAt: entry.actualExpiry,
+        unlimited: entry.unlimited,
+        transaction: tx,
+        sessionCurrent: current,
+        onMessage: onMessage,
+      ))
+        return false;
+      if (!await _prepareTemporaryE2ee(sessionId, entry.role) || !current()) {
+        detach();
+        return false;
+      }
+      await resumeBoundEnigmaV2(sessionId);
+      if (!current()) {
+        detach();
+        return false;
+      }
+      return true;
+    } catch (_) {
+      detach();
+      return false;
+    }
+  }
+
+  Future<bool> activateConfirmedEnigmaV2({
+    required String sessionId,
+    required String role,
+    required bool Function() localConsentCurrent,
+    required void Function(Map<String, dynamic>) onMessage,
+  }) async {
+    if (!_enigmaV2ClientReady ||
+        !_temporaryQueueClientReady ||
+        !localConsentCurrent())
+      return false;
+    final scope = _temporaryScope();
+    if (scope == null ||
+        !RegExp(r'^[a-f0-9]{48}$').hasMatch(sessionId) ||
+        (role != 'owner' && role != 'guest') ||
+        _temporaryUncertainSessions.contains(sessionId))
+      return false;
+    final sessions = await fetchConfirmedTemporarySessions(includeV2: true);
+    if (sessions == null || !_temporaryCurrent(scope) || !localConsentCurrent())
+      return false;
+    final matches = sessions
+        .where(
+          (s) =>
+              s['sessionId'] == sessionId &&
+              s['role'] == role &&
+              s['deliveryProtocolVersion'] == 2,
+        )
+        .toList();
+    if (matches.length != 1) return false;
+    final lifetime = EnigmaSessionLifetime.fromServer(
+      matches.single,
+      DateTime.now().toUtc(),
+    );
+    if (lifetime == null) return false;
+    final existing = _enigmaV2Keys[sessionId];
+    if (existing != null) return existing.role == role && existing.current();
+    final identity = temp_e2ee.TemporarySignalE2eeService.identityForSession(
+      sessionId,
+      role,
+    );
+    final storageIdentity =
+        temp_e2ee.TemporarySignalE2eeService.storageIdentityForLocalIdentity(
+          scope.accountId,
+          identity,
+        );
+    const storage = FlutterSecureStorage();
+    final transaction = TemporaryReceiveTransaction(
+      scope: storageIdentity,
+      read: (key) => storage.read(key: key),
+      write: (key, value) => storage.write(key: key, value: value),
+    );
+    bool allowed() =>
+        _temporaryCurrent(scope) &&
+        localConsentCurrent() &&
+        lifetime.isActiveAt(DateTime.now().toUtc()) &&
+        !_temporaryUncertainSessions.contains(sessionId);
+    void detach() {
+      final keys = _enigmaV2Keys[sessionId];
+      if (keys == null || !identical(keys.transaction, transaction)) return;
+      _enigmaV2Routes.remove(sessionId);
+      _enigmaV2Senders.remove(sessionId);
+      _enigmaV2Resumers.remove(sessionId);
+      _enigmaV2Keys.remove(sessionId);
+      _temporaryQueueExpiryTimers.remove(sessionId)?.cancel();
+    }
+
+    try {
+      final service = _temporaryService(sessionId, role, scope);
+      if (!await service.hasExistingStagedRecoveryState(
+            sessionId: sessionId,
+            role: role,
+            transaction: transaction,
+          ) ||
+          !allowed())
+        return false;
+      if (!bindEnigmaV2Transport(
+        sessionId: sessionId,
+        role: role,
+        expiresAt: lifetime.expiresAt,
+        unlimited: lifetime.unlimited,
+        transaction: transaction,
+        sessionCurrent: allowed,
+        onMessage: onMessage,
+      ))
+        return false;
+      if (!await _prepareTemporaryE2ee(sessionId, role) || !allowed()) {
+        detach();
+        return false;
+      }
+      await resumeBoundEnigmaV2(sessionId);
+      if (!allowed()) {
+        detach();
+        return false;
+      }
+      return true;
+    } catch (_) {
+      detach();
+      return false;
+    }
+  }
+
+  Future<bool> activateConfirmedTemporaryOwner(
+    String sessionId, {
+    int deliveryVersion = 0,
+  }) async {
+    if (!TemporaryDeliveryProtocol.canRequestMode(
+      deliveryVersion,
+      clientReady: _temporaryQueueClientReady,
+    ))
+      return false;
+    final scope = _temporaryScope();
+    final id = sessionId.trim().toLowerCase();
+    if (scope == null ||
+        !RegExp(r'^[a-f0-9]{48}$').hasMatch(id) ||
+        _temporaryUncertainSessions.contains(id))
+      return false;
+    // Verify fresh server authority in this method too: never accept a
+    // caller-supplied local record or a stale UI list by itself.
+    final sessions = await fetchConfirmedTemporarySessions();
+    if (sessions == null ||
+        !_temporaryCurrent(scope) ||
+        !sessions.any(
+          (s) =>
+              s['sessionId'] == id &&
+              s['role'] == 'owner' &&
+              TemporaryDeliveryProtocol.confirmsRequestedMode(
+                {...s, 'success': true},
+                deliveryVersion,
+                clientReady: _temporaryQueueClientReady,
+              ),
+        )) {
+      return false;
+    }
+    if (deliveryVersion == 1) {
+      final record = sessions.firstWhere((s) => s['sessionId'] == id);
+      return _installTemporaryQueueReceiver(
+        {...record, 'success': true},
+        scope,
+        recovering: true,
+      );
+    }
+    if (_temporaryQueueKeys.containsKey(id)) return false;
+    if (_temporaryRoles.containsKey(id) && _temporaryRoles[id] != 'owner') {
+      return false;
+    }
+    // Never generate a replacement Signal identity during owner recovery.
+    // Check persisted local identity and peer ratchet before _prepareTemporaryE2ee,
+    // which otherwise calls ensureIdentity() and can create new key material.
+    try {
+      final recoveryService = _temporaryService(id, 'owner', scope);
+      final persisted = await recoveryService.hasExistingRecoveryState(
+        id,
+        'owner',
+      );
+      if (!persisted || !_temporaryCurrent(scope)) return false;
+    } catch (_) {
+      return false;
+    }
+    _temporaryRoles[id] = 'owner';
+    final published = await _prepareTemporaryE2ee(id, 'owner');
+    if (!published || !_temporaryCurrent(scope)) {
+      if (_temporaryCurrent(scope)) _temporaryRoles.remove(id);
+      return false;
+    }
+    return true;
+  }
+
+  /// Read-only check: never create a new Signal identity while restoring a
+  /// previously approved guest on a fresh authenticated connection.
+  Future<bool> hasPersistedTemporaryGuestRecoveryState(
+    String sessionId, {
+    int deliveryVersion = 0,
+  }) async {
+    if (!TemporaryDeliveryProtocol.canRequestMode(
+      deliveryVersion,
+      clientReady: _temporaryQueueClientReady,
+    ))
+      return false;
+    final scope = _temporaryScope();
+    final id = sessionId.trim().toLowerCase();
+    if (scope == null ||
+        !RegExp(r'^[a-f0-9]{48}$').hasMatch(id) ||
+        _temporaryUncertainSessions.contains(id))
+      return false;
+    try {
+      final service = _temporaryService(id, 'guest', scope);
+      final bool hasState;
+      if (deliveryVersion == 1) {
+        final identity = temp_e2ee
+            .TemporarySignalE2eeService.identityForSession(id, 'guest');
+        final storageIdentity =
+            temp_e2ee
+                .TemporarySignalE2eeService.storageIdentityForLocalIdentity(
+              scope.accountId,
+              identity,
+            );
+        const storage = FlutterSecureStorage();
+        final transaction = TemporaryReceiveTransaction(
+          scope: storageIdentity,
+          read: (key) => storage.read(key: key),
+          write: (key, value) => storage.write(key: key, value: value),
+        );
+        hasState = await service.hasExistingStagedRecoveryState(
+          sessionId: id,
+          role: 'guest',
+          transaction: transaction,
+        );
+      } else {
+        hasState = await service.hasExistingRecoveryState(id, 'guest');
+      }
+      return hasState && _temporaryCurrent(scope);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Trust 662E: only an affirmative server result means the session ended.
+  /// A local UI must never call this 'ended' on timeout or on an old server.
+  Future<bool> endConfirmedTemporarySession(String sessionId) async {
+    final scope = _temporaryScope();
+    final id = sessionId.trim().toLowerCase();
+    if (scope == null ||
+        !RegExp(r'^[a-f0-9]{48}$').hasMatch(id) ||
+        !await supportsTemporaryOwnerApproval() ||
+        !_temporaryCurrent(scope)) {
+      return false;
+    }
+    final random = Random.secure();
+    final requestId = List<int>.generate(
+      16,
+      (_) => random.nextInt(256),
+    ).map((v) => v.toRadixString(16).padLeft(2, '0')).join();
+    final response = Completer<bool>();
+    void handler(Map<String, dynamic> event) {
+      if (!_temporaryCurrent(scope) ||
+          event['type'] != 'temporary_contact_end_result')
+        return;
+      final raw = event['data'];
+      if (raw is! Map ||
+          raw['requestId'] != requestId ||
+          raw['sessionId'] != id)
+        return;
+      if (!response.isCompleted) response.complete(raw['success'] == true);
+    }
+
+    addMessageHandler(handler);
+    try {
+      if (!_send('temporary_contact_end', {
+        'requestId': requestId,
+        'sessionId': id,
+      }))
+        return false;
+      final ended = await response.future.timeout(const Duration(seconds: 8));
+      if (!_temporaryCurrent(scope) || !ended) return false;
+      _temporaryRoles.remove(id);
+      await _purgeEndedTemporaryQueue(id, scope);
+      if (!_temporaryCurrent(scope)) return false;
+      _temporaryE2eeServices.remove(id);
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      removeMessageHandler(handler);
+    }
+  }
+
+  /// Re-fetch approvals missed while the temporary invitation screen was closed.
+  /// The server binds results to this authenticated owner socket.
+  bool _enigmaResolveBusy = false;
+
+  Future<Map<String, dynamic>?> resolveEnigmaInvitation(String token) async {
+    final scope = _temporaryScope();
+    if (scope == null ||
+        _enigmaResolveBusy ||
+        !_enigmaV2ClientReady ||
+        !_temporaryQueueClientReady ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(token))
+      return null;
+    _enigmaResolveBusy = true;
+    final response = Completer<Map<String, dynamic>?>();
+    void receive(Map<String, dynamic> event) {
+      if (response.isCompleted ||
+          !_temporaryCurrent(scope) ||
+          event['type'] != 'temporary_contact_resolved')
+        return;
+      final raw = event['data'];
+      if (raw is! Map || raw['token'] != token || raw['success'] != true)
+        return;
+      response.complete(Map<String, dynamic>.from(raw));
+    }
+
+    try {
+      if (!await supportsTemporaryOwnerApproval() || !_temporaryCurrent(scope))
+        return null;
+      addMessageHandler(receive);
+      if (!_send('temporary_contact_resolve', {'token': token})) return null;
+      final result = await response.future.timeout(
+        const Duration(seconds: 12),
+        onTimeout: () => null,
+      );
+      if (result == null ||
+          !_temporaryCurrent(scope) ||
+          result['allowMessages'] != true)
+        return null;
+      final protocol = result['deliveryProtocolVersion'] ?? 1;
+      if (protocol != 1 && protocol != 2) return null;
+      if (protocol == 2 &&
+          (!_enigmaV2Negotiated ||
+              result['asyncVersion'] != 1 ||
+              result['deliveryVersion'] != 1 ||
+              result['allowCalls'] != false ||
+              result['allowFiles'] != false))
+        return null;
+      if (protocol == 1 && result['asyncVersion'] != null) return null;
+      final expiry = DateTime.tryParse(
+        result[protocol == 2 ? 'inviteExpiresAt' : 'expiresAt']?.toString() ??
+            '',
+      );
+      if (expiry == null || !expiry.isAfter(DateTime.now().toUtc()))
+        return null;
+      return result;
+    } catch (_) {
+      return null;
+    } finally {
+      removeMessageHandler(receive);
+      _enigmaResolveBusy = false;
+    }
+  }
+
+  Future<bool> joinEnigmaV2WithConsent({
+    required String token,
+    required DateTime inviteExpiresAt,
+    String? localAlias,
+  }) async {
+    final scope = _temporaryScope();
+    if (scope == null ||
+        !_enigmaV2ClientReady ||
+        !_temporaryQueueClientReady ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(token))
+      return false;
+    bool current() => _temporaryCurrent(scope);
+    try {
+      if (!await supportsTemporaryOwnerApproval() ||
+          !current() ||
+          !_enigmaV2Negotiated)
+        return false;
+      await TemporaryRecoveryStore().saveV2Consent(
+        accountId: scope.accountId,
+        role: 'guest',
+        id: token,
+        expiresAt: inviteExpiresAt,
+        localAlias: localAlias,
+        isCurrent: current,
+      );
+      if (!current() ||
+          !_enigmaV2Negotiated ||
+          !inviteExpiresAt.isAfter(DateTime.now().toUtc()))
+        return false;
+      return joinTemporaryContact(
+        token,
+        deliveryVersion: 1,
+        deliveryProtocolVersion: 2,
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> decideEnigmaV2WithConsent({
+    required String requestId,
+    required bool approved,
+    required DateTime inviteExpiresAt,
+    String? localAlias,
+    String? ownerInviteToken,
+  }) async {
+    final scope = _temporaryScope();
+    if (scope == null ||
+        !_enigmaV2ClientReady ||
+        !_temporaryQueueClientReady ||
+        !RegExp(r'^[a-f0-9]{32}$').hasMatch(requestId))
+      return false;
+    bool current() => _temporaryCurrent(scope);
+    try {
+      if (!await supportsTemporaryOwnerApproval() ||
+          !current() ||
+          !_enigmaV2Negotiated)
+        return false;
+      final store = TemporaryRecoveryStore();
+      if (approved) {
+        await store.saveV2Consent(
+          accountId: scope.accountId,
+          role: 'owner',
+          id: requestId,
+          expiresAt: inviteExpiresAt,
+          localAlias: localAlias,
+          ownerInviteToken: ownerInviteToken,
+          isCurrent: current,
+        );
+      } else {
+        await store.removeV2Consent(scope.accountId, 'owner', requestId);
+      }
+      if (!current() || !_enigmaV2Negotiated) return false;
+      if (approved && !inviteExpiresAt.isAfter(DateTime.now().toUtc()))
+        return false;
+      return decideTemporaryContactJoin(
+        requestId,
+        approved,
+        deliveryVersion: 1,
+        deliveryProtocolVersion: 2,
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  bool get _enigmaV2Negotiated {
+    final verified = _enigmaV2VerifiedScope;
+    return _enigmaV2ClientReady &&
+        _temporaryQueueClientReady &&
+        verified != null &&
+        _temporaryCurrent(verified);
+  }
+
+  bool requestPendingTemporaryJoins({bool includeV2 = false}) {
+    if (includeV2 && !_enigmaV2Negotiated) return false;
+    if (_temporaryScope() == null) return false;
+    return _send('temporary_contact_pending_get', <String, dynamic>{
+      if (includeV2) 'asyncVersion': 1,
+      if (includeV2) 'deliveryProtocolVersion': 2,
+    });
+  }
+
+  bool decideTemporaryContactJoin(
+    String requestId,
+    bool approved, {
+    int deliveryVersion = 0,
+    int deliveryProtocolVersion = 1,
+  }) {
+    final v2 = deliveryProtocolVersion == 2;
+    if (deliveryProtocolVersion != 1 && !v2) return false;
+    if (v2 &&
+        (!_enigmaV2ClientReady ||
+            !_temporaryQueueClientReady ||
+            deliveryVersion != 1))
+      return false;
+    if (!TemporaryDeliveryProtocol.canRequestMode(
+      deliveryVersion,
+      clientReady: _temporaryQueueClientReady,
+    ))
+      return false;
+    if (_temporaryScope() == null) return false;
+    final id = requestId.trim().toLowerCase();
+    if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id)) return false;
+    if (v2 && !_enigmaV2Negotiated) return false;
+    return _send('temporary_contact_join_decision', <String, dynamic>{
+      'requestId': id,
+      'approved': approved,
+      'deliveryVersion': deliveryVersion,
+      if (v2) 'asyncVersion': 1,
+      if (v2) 'deliveryProtocolVersion': 2,
+    });
+  }
+
+  Future<bool> joinTemporaryContactSecurely(
+    String token, {
+    int deliveryVersion = 0,
+    int deliveryProtocolVersion = 1,
+  }) async {
+    final v2 = deliveryProtocolVersion == 2;
+    if (deliveryProtocolVersion != 1 && !v2) return false;
+    if (v2 &&
+        (!_enigmaV2ClientReady ||
+            !_temporaryQueueClientReady ||
+            deliveryVersion != 1))
+      return false;
+    if (!TemporaryDeliveryProtocol.canRequestMode(
+      deliveryVersion,
+      clientReady: _temporaryQueueClientReady,
+    ))
+      return false;
+    final scope = _temporaryScope();
+    if (scope == null) return false;
+    if (!await supportsTemporaryOwnerApproval() || !_temporaryCurrent(scope)) {
+      return false;
+    }
+    if (v2 && !_enigmaV2Negotiated) return false;
+    return joinTemporaryContact(
+      token,
+      deliveryVersion: deliveryVersion,
+      deliveryProtocolVersion: deliveryProtocolVersion,
+    );
+  }
+
+  // Retained for callers that explicitly probed this same live socket.
+  // Never send an unchecked join to a legacy auto-accepting server.
+  bool joinTemporaryContact(
+    String token, {
+    int deliveryVersion = 0,
+    int deliveryProtocolVersion = 1,
+  }) {
+    final v2 = deliveryProtocolVersion == 2;
+    if (deliveryProtocolVersion != 1 && !v2) return false;
+    if (v2 &&
+        (!_enigmaV2ClientReady ||
+            !_temporaryQueueClientReady ||
+            deliveryVersion != 1))
+      return false;
+    if (!TemporaryDeliveryProtocol.canRequestMode(
+      deliveryVersion,
+      clientReady: _temporaryQueueClientReady,
+    ))
+      return false;
+    final scope = _temporaryScope();
+    if (scope == null ||
+        _temporaryApprovalVerifiedScope != scope ||
+        !_temporaryCurrent(scope))
+      return false;
+    final value = token.trim().toLowerCase();
+    if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(value)) return false;
+    if (v2 && !_enigmaV2Negotiated) return false;
+    return _send('temporary_contact_join', {
+      'token': value,
+      'approvalVersion': 1,
+      'deliveryVersion': deliveryVersion,
+      if (v2) 'asyncVersion': 1,
+      if (v2) 'deliveryProtocolVersion': 2,
+    });
+  }
+
+  String enigmaSendDiagnostic = 'E00';
+
+  Future<bool> sendTemporaryEncryptedMessage({
+    required String sessionId,
+    required String role,
+    required String text,
+    String? messageId,
+  }) async {
+    enigmaSendDiagnostic = 'E00';
+    bool fail(String code) {
+      enigmaSendDiagnostic = code;
+      return false;
+    }
+
+    final scope = _temporaryScope();
+    if (scope == null) return fail('E01');
+    final id = sessionId.trim().toLowerCase();
+    final normalizedRole = role.trim().toLowerCase();
+    final messageText = text.trim();
+    if (messageText.isEmpty) return false;
+    final v2 = _enigmaV2Keys[id];
+    if (v2 != null) {
+      if (v2.role != normalizedRole || !v2.current()) return fail('E02');
+      final mid = messageId?.trim();
+      if (mid == null || !RegExp(r'^[a-zA-Z0-9_-]{6,120}$').hasMatch(mid))
+        return fail('E03');
+      try {
+        if (!v2.current()) return fail('E02');
+        final deadline = Stopwatch()..start();
+        while (v2.current()) {
+          final pending = await v2.transaction.pendingOutgoingReceipts();
+          if (pending.isEmpty) break;
+          var sameMessage = false;
+          for (final raw in pending.values) {
+            final saved = jsonDecode(raw);
+            if (saved is! Map || saved['payload'] is! Map) return fail('E05');
+            final payload = saved['payload'] as Map;
+            if (payload['messageId'] == mid) {
+              if (payload['text'] != messageText) return fail('E05');
+              sameMessage = true;
+            }
+          }
+          if (sameMessage) break;
+          if (deadline.elapsed >= const Duration(seconds: 8))
+            return fail('E04');
+          await resumeBoundEnigmaV2(id);
+          await Future<void>.delayed(const Duration(milliseconds: 450));
+        }
+        if (!v2.current()) return fail('E02');
+        final receipts = await v2.transaction.pendingOutgoingReceipts();
+        var time = DateTime.now().toUtc().toIso8601String();
+        for (final raw in receipts.values) {
+          final saved = jsonDecode(raw);
+          if (saved is! Map || saved['payload'] is! Map) return fail('E05');
+          final payload = saved['payload'] as Map;
+          if (payload['messageId'] == mid) {
+            if (payload['text'] != messageText || payload['time'] is! String)
+              return fail('E05');
+            time = payload['time'] as String;
+          }
+        }
+        if (!v2.current()) return fail('E02');
+        try {
+          return await sendBoundEnigmaV2(id, mid, time, messageText)
+              ? true
+              : fail('E07');
+        } on temp_e2ee.E2eeSessionMissing {
+          if (!v2.current()) return fail('E02');
+          await _requestTemporaryE2eeBundle(id, normalizedRole);
+          if (!v2.current()) return fail('E02');
+          return await sendBoundEnigmaV2(id, mid, time, messageText)
+              ? true
+              : fail('E07');
+        }
+      } catch (e) {
+        return fail('E06-' + e.runtimeType.toString());
+      }
+    }
+    if (_temporaryQueueKeys.containsKey(id)) {
+      return _sendTemporaryQueued(
+        id,
+        normalizedRole,
+        messageText,
+        messageId,
+        scope,
+      );
+    }
+    if (_temporaryRoles[id] != normalizedRole) return fail('E08');
+    try {
+      final localId = temp_e2ee.TemporarySignalE2eeService.identityForSession(
+        id,
+        normalizedRole,
+      );
+      final peerId =
+          temp_e2ee.TemporarySignalE2eeService.peerIdentityForSession(
+            id,
+            normalizedRole,
+          );
+      final service = _temporaryService(id, normalizedRole, scope);
+      await service.initializeForIdentity(localId);
+      if (!_temporaryCurrent(scope)) return false;
+      final outgoingMessageId = messageId?.trim().isNotEmpty == true
+          ? messageId!.trim()
+          : DateTime.now().microsecondsSinceEpoch.toString();
+      final sentAt = DateTime.now().toUtc().toIso8601String();
+      final payload = <String, dynamic>{
+        'sessionId': id,
+        'messageId': outgoingMessageId,
+        'time': sentAt,
+        'text': messageText,
+      };
+      Map<String, dynamic> encrypted;
+      try {
+        encrypted = await service.encrypt(peerId, payload);
+      } on temp_e2ee.E2eeSessionMissing {
+        if (!await _prepareTemporaryE2ee(id, normalizedRole) ||
+            !_temporaryCurrent(scope))
+          return false;
+        await _requestTemporaryE2eeBundle(id, normalizedRole);
+        if (!_temporaryCurrent(scope)) return false;
+        encrypted = await service.encrypt(peerId, payload);
+      }
+      if (!_temporaryCurrent(scope)) return false;
+      final requestKey = '$id/$outgoingMessageId';
+      if (_temporarySendRequests.containsKey(requestKey)) return false;
+      final request = Completer<bool>();
+      _temporarySendRequests[requestKey] = request;
+      try {
+        if (!_send('temporary_message', <String, dynamic>{
+          'sessionId': id,
+          'messageId': outgoingMessageId,
+          'time': sentAt,
+          ...encrypted,
+        }))
+          return false;
+        final forwarded = await request.future.timeout(
+          const Duration(seconds: 12),
+          onTimeout: () => false,
+        );
+        return forwarded &&
+            _temporaryCurrent(scope) &&
+            _temporaryRoles[id] == normalizedRole;
+      } finally {
+        if (identical(_temporarySendRequests[requestKey], request)) {
+          _temporarySendRequests.remove(requestKey);
+        }
+      }
+    } catch (_) {
+      return false;
+    }
+  }
+
+  bool usesTemporaryQueue(String sessionId) {
+    final v2 = _enigmaV2Keys[sessionId];
+    if (v2 != null) return v2.current();
+    return _temporaryQueueKeys.containsKey(sessionId);
+  }
+
+  // Resume only committed ciphertext, in order, for the authenticated scope.
+  // A failed retry retains the receipt and stops the recovery pass.
+  Future<void> _resumeTemporaryOutgoing(
+    String id,
+    String role,
+    _TemporaryScope scope,
+  ) async {
+    final queued = _temporaryQueueKeys[id];
+    if (!_temporaryQueueClientReady ||
+        queued == null ||
+        queued.role != role ||
+        !queued.current() ||
+        !_temporaryQueuePublished.contains(id))
+      return;
+    try {
+      final pending = await queued.transaction.pendingOutgoingReceipts();
+      for (final entry in pending.entries) {
+        if (!_temporaryCurrent(scope) || !queued.current()) return;
+        final decoded = jsonDecode(entry.value);
+        if (decoded is! Map || decoded['payload'] is! Map) return;
+        final payload = decoded['payload'] as Map;
+        final text = payload['text'];
+        if (payload['sessionId'] != id ||
+            payload['messageId'] != entry.key ||
+            text is! String ||
+            text.isEmpty ||
+            payload['time'] is! String)
+          return;
+        if (!await _sendTemporaryQueued(id, role, text, entry.key, scope))
+          return;
+      }
+    } catch (_) {
+      // Preserve receipts for the next authenticated reconnect.
+    }
+  }
+
+  // Keep the same ID across retries; retire only after confirmed history.
+  Future<bool> _sendTemporaryQueued(
+    String id,
+    String role,
+    String text,
+    String? messageId,
+    _TemporaryScope scope,
+  ) async {
+    final queued = _temporaryQueueKeys[id];
+    final mid = messageId?.trim();
+    if (!_temporaryQueueClientReady ||
+        queued == null ||
+        queued.role != role ||
+        !queued.current() ||
+        !_temporaryQueuePublished.contains(id) ||
+        mid == null ||
+        !RegExp(r'^[a-zA-Z0-9_-]{6,120}$').hasMatch(mid))
+      return false;
+    final key = '$id/$mid';
+    if (_temporarySendRequests.containsKey(key)) return false;
+    final request = Completer<bool>();
+    _temporarySendRequests[key] = request;
+    bool current() =>
+        _temporaryCurrent(scope) &&
+        queued.current() &&
+        identical(_temporarySendRequests[key], request);
+    try {
+      final history = TemporaryChatHistoryStore();
+      final confirmed = await history.readDelivery(
+        accountId: scope.accountId,
+        sessionId: id,
+        role: role,
+        expiresAt: queued.expiresAt,
+        outgoing: true,
+      );
+      if (!current()) return false;
+      for (final row in confirmed) {
+        if (row['id'] != mid) continue;
+        if (row['text'] != text) return false;
+        final retired = await queued.transaction.retireConfirmed(
+          mid,
+          outgoing: true,
+        );
+        return retired && current();
+      }
+      final saved = await queued.transaction.pendingOutgoing(mid);
+      String time = DateTime.now().toUtc().toIso8601String();
+      if (saved != null) {
+        final decoded = jsonDecode(saved);
+        if (decoded is! Map || decoded['payload'] is! Map) return false;
+        final payload = decoded['payload'] as Map;
+        if (payload['sessionId'] != id ||
+            payload['messageId'] != mid ||
+            payload['text'] != text ||
+            payload['time'] is! String)
+          return false;
+        time = payload['time'] as String;
+      }
+      if (!current()) return false;
+      final service = _temporaryService(id, role, scope);
+      Future<Map<String, dynamic>> encrypt() => service.sendStaged(
+        sessionId: id,
+        role: role,
+        messageId: mid,
+        time: time,
+        text: text,
+        transaction: queued.transaction,
+      );
+      Map<String, dynamic> envelope;
+      try {
+        envelope = await encrypt();
+      } on temp_e2ee.E2eeSessionMissing {
+        if (!current()) return false;
+        await _requestTemporaryE2eeBundle(id, role);
+        if (!current()) return false;
+        envelope = await encrypt();
+      }
+      if (!current() ||
+          !_send('temporary_message', {...envelope, 'deliveryVersion': 1}))
+        return false;
+      final accepted = await request.future.timeout(
+        const Duration(seconds: 12),
+        onTimeout: () => false,
+      );
+      if (!accepted || !current()) return false;
+      await history.persistDelivery(
+        accountId: scope.accountId,
+        sessionId: id,
+        role: role,
+        expiresAt: queued.expiresAt,
+        outgoing: true,
+        isCurrent: current,
+        payload: {
+          'sessionId': id,
+          'messageId': mid,
+          'text': text,
+          'time': time,
+        },
+      );
+      if (!current()) return false;
+      final retired = await queued.transaction.retireConfirmed(
+        mid,
+        outgoing: true,
+      );
+      return retired && current();
+    } catch (_) {
+      return false;
+    } finally {
+      if (identical(_temporarySendRequests[key], request)) {
+        _temporarySendRequests.remove(key);
+      }
+    }
+  }
+
+  Future<bool> _prepareTemporaryE2ee(String sessionId, String role) async {
+    final scope = _temporaryScope();
+    if (scope == null ||
+        !_temporaryKeyScopeCurrent(sessionId, role, scope) ||
+        _temporaryUncertainSessions.contains(sessionId))
+      return false;
+    final existing = _temporaryPublishRequests[sessionId];
+    if (existing != null) {
+      try {
+        return await existing.future.timeout(const Duration(seconds: 11)) &&
+            _temporaryCurrent(scope);
+      } catch (_) {
+        return false;
+      }
+    }
+    final request = Completer<bool>();
+    _temporaryPublishRequests[sessionId] = request;
+    try {
+      final localId = temp_e2ee.TemporarySignalE2eeService.identityForSession(
+        sessionId,
+        role,
+      );
+      final service = _temporaryService(sessionId, role, scope);
+      final TemporaryReceiveTransaction? queued =
+          _temporaryQueueKeys[sessionId]?.transaction ??
+          _enigmaV2Keys[sessionId]?.transaction;
+      final Map<String, dynamic> bundle;
+      if (queued != null) {
+        bundle = await service.createStagedPublicBundle(
+          sessionId: sessionId,
+          role: role,
+          transaction: queued,
+        );
+      } else {
+        await service.initializeForIdentity(localId);
+        if (!_temporaryKeyScopeCurrent(sessionId, role, scope)) return false;
+        bundle = await service.createPublicBundle();
+      }
+      if (!_temporaryKeyScopeCurrent(sessionId, role, scope)) return false;
+      if (!_send('temporary_e2ee_bundle_publish', <String, dynamic>{
+        'sessionId': sessionId,
+        ...bundle,
+        if (queued != null) 'deliveryVersion': 1,
+      }))
+        return false;
+      final accepted = await request.future.timeout(
+        const Duration(seconds: 10),
+        onTimeout: () {
+          if (_temporaryCurrent(scope)) {
+            _temporaryUncertainSessions.add(sessionId);
+          }
+          return false;
+        },
+      );
+      return accepted && _temporaryKeyScopeCurrent(sessionId, role, scope);
+    } catch (_) {
+      return false;
+    } finally {
+      if (!request.isCompleted) request.complete(false);
+      if (identical(_temporaryPublishRequests[sessionId], request)) {
+        _temporaryPublishRequests.remove(sessionId);
+      }
+    }
+  }
+
+  Future<void> _requestTemporaryE2eeBundle(
+    String sessionId,
+    String role,
+  ) async {
+    final scope = _temporaryScope();
+    if (scope == null ||
+        !_temporaryKeyScopeCurrent(sessionId, role, scope) ||
+        _temporaryUncertainSessions.contains(sessionId)) {
+      throw StateError('Temporary E2EE connection is unavailable');
+    }
+    final existing = _temporaryBundleRequests[sessionId];
+    if (existing != null) {
+      await existing.future;
+      if (!_temporaryKeyScopeCurrent(sessionId, role, scope))
+        throw StateError('Temporary E2EE connection changed');
+      return;
+    }
+    final localId = temp_e2ee.TemporarySignalE2eeService.identityForSession(
+      sessionId,
+      role,
+    );
+    final peerId = temp_e2ee.TemporarySignalE2eeService.peerIdentityForSession(
+      sessionId,
+      role,
+    );
+    final service = _temporaryService(sessionId, role, scope);
+    final TemporaryReceiveTransaction? queued =
+        _temporaryQueueKeys[sessionId]?.transaction ??
+        _enigmaV2Keys[sessionId]?.transaction;
+    if (queued == null) await service.initializeForIdentity(localId);
+    if (!_temporaryKeyScopeCurrent(sessionId, role, scope))
+      throw StateError('Temporary E2EE connection changed');
+    final request = Completer<Map<String, dynamic>>();
+    _temporaryBundleRequests[sessionId] = request;
+    try {
+      if (!_send('temporary_e2ee_bundle_get', {
+        'sessionId': sessionId,
+        if (queued != null) 'deliveryVersion': 1,
+      })) {
+        throw StateError('Temporary E2EE server unavailable');
+      }
+      final bundle = await request.future.timeout(
+        const Duration(seconds: 10),
+        onTimeout: () {
+          if (_temporaryCurrent(scope)) {
+            _temporaryUncertainSessions.add(sessionId);
+          }
+          throw TimeoutException('Temporary E2EE bundle request timed out');
+        },
+      );
+      if (!_temporaryKeyScopeCurrent(sessionId, role, scope))
+        throw StateError('Temporary E2EE connection changed');
+      if (queued != null) {
+        await service.processStagedRemoteBundle(
+          sessionId: sessionId,
+          role: role,
+          data: bundle,
+          transaction: queued,
+        );
+      } else {
+        await service.processRemoteBundle(peerId, bundle);
+      }
+      if (!_temporaryKeyScopeCurrent(sessionId, role, scope))
+        throw StateError('Temporary E2EE connection changed');
+    } finally {
+      if (identical(_temporaryBundleRequests[sessionId], request)) {
+        _temporaryBundleRequests.remove(sessionId);
+      }
+    }
   }
 
   Future<bool> setE2eeEnabled(bool enabled) async {
@@ -2944,10 +6100,16 @@ class SocketService {
         'id': id,
         'to': target,
         'time': localMessage['time'],
-        'autoDeleteAfterReadSeconds': localMessage['autoDeleteAfterReadSeconds'] ?? 0,
+        'autoDeleteAfterReadSeconds':
+            localMessage['autoDeleteAfterReadSeconds'] ?? 0,
         'autoDeleteUnreadSeconds': localMessage['autoDeleteUnreadSeconds'] ?? 0,
         ...encrypted,
       };
+      final inviteToken = localMessage['enigmaInviteToken'];
+      if (inviteToken is String &&
+          RegExp(r'^[a-f0-9]{64}$').hasMatch(inviteToken)) {
+        envelope['enigmaInviteToken'] = inviteToken;
+      }
       if (!_send('e2ee_message', envelope)) {
         throw StateError('Нет соединения с сервером');
       }
@@ -3779,6 +6941,7 @@ class SocketService {
     // Invalidate callbacks from this socket before any asynchronous
     // account cleanup or channel shutdown can suspend this method.
     ++_connectionGeneration;
+    _clearTemporaryRuntime();
     pendingDeviceTransfer.value = null;
     _accountIdentity.clear();
     pendingDeviceTransfer.value = null;
@@ -3806,6 +6969,15 @@ class SocketService {
     final channel = _channel;
 
     if (clearUser) {
+      if (_backgroundPushBindingEnabled && Platform.isAndroid) {
+        try {
+          await _clearBackgroundPushBinding();
+        } catch (_) {
+          // Preserve the existing logout flow.
+          // The new delivery protocol remains disabled.
+        }
+      }
+
       _authenticated = false;
       recoveryConfigured = null;
       await SystemCallService.clearAccount();

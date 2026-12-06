@@ -1,13 +1,12 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const store = require('./support_ticket_store');
 const { validateTicket, submitSupportTicket } = require('./support_ticket');
 
 async function processTicket(user, requestId, data) {
-  if (
-    typeof requestId !== 'string' ||
-    !/^[a-zA-Z0-9_-]{8,100}$/.test(requestId)
-  ) {
+  if (typeof requestId !== 'string' ||
+      !/^[a-zA-Z0-9_-]{8,100}$/.test(requestId)) {
     throw new Error('Некорректный идентификатор обращения');
   }
 
@@ -18,7 +17,7 @@ async function processTicket(user, requestId, data) {
     return {
       accepted: existing.status === 'accepted',
       ticketId: existing.ticketId || null,
-      status: existing.status,
+      status: existing.status
     };
   }
 
@@ -28,7 +27,7 @@ async function processTicket(user, requestId, data) {
     return {
       accepted: record.status === 'accepted',
       ticketId: record.ticketId,
-      status: record.status,
+      status: record.status
     };
   }
   store.claimTicket(user, requestId);
@@ -37,19 +36,17 @@ async function processTicket(user, requestId, data) {
     const result = await submitSupportTicket({
       ...ticket,
       consent: true,
-      ticketId: created.record.ticketId,
+      ticketId: created.record.ticketId
     });
 
     store.updateTicket(user, requestId, 'accepted', {
-      ticketId: result.ticketId,
+      ticketId: result.ticketId
     });
 
     return { ...result, status: 'accepted' };
-  } catch (_) {
+  } catch (error) {
     store.updateTicket(user, requestId, 'unknown');
-    throw new Error(
-      'Результат отправки не подтверждён. Не отправляйте повторно.',
-    );
+    throw new Error('Результат отправки не подтверждён. Не отправляйте повторно.');
   }
 }
 

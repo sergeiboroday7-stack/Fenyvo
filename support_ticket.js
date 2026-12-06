@@ -34,10 +34,8 @@ async function submitSupportTicket({ text, email, consent, ticketId }) {
     throw new Error('Служба отправки обращений пока недоступна');
   }
 
-  if (
-    typeof ticketId !== 'string' ||
-    !/^FEN-[0-9]{13}-[0-9A-F]{12}$/.test(ticketId)
-  ) {
+  if (typeof ticketId !== 'string' ||
+      !/^FEN-[0-9]{13}-[0-9A-F]{12}$/.test(ticketId)) {
     throw new Error('Invalid ticket ID');
   }
 
@@ -75,9 +73,7 @@ async function submitSupportTicket({ text, email, consent, ticketId }) {
     return { ticketId, accepted: true };
   } catch (error) {
     if (error?.name === 'AbortError') {
-      throw new Error(
-        'Время отправки обращения истекло. Проверьте почту перед повторной попыткой',
-      );
+      throw new Error('Время отправки обращения истекло. Проверьте почту перед повторной попыткой');
     }
     throw error;
   } finally {
